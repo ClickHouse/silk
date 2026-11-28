@@ -89,5 +89,4 @@ Check without modifying (as CI does), and type-check the Python sources with myp
 
 ## Pull requests
 
-All PRs must pass every CI job before merging: `fmt`, and the full test
-matrix (coverage, release, TSan, ASan, UBSan, MSan) on both amd64 and arm64.
+All PRs must pass every CI job before merging: `fmt`, the full test matrix (debug, release, TSan, ASan, UBSan, MSan) on both amd64 and arm64, and the coverage job on amd64.
