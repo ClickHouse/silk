@@ -1,6 +1,7 @@
 import argparse
 import logging
 import resource
+import shlex
 import signal
 import subprocess
 import sys
@@ -165,15 +166,15 @@ def _params(args: argparse.Namespace, cls: type[Params]) -> Params:
     return cls(**values)
 
 
-def _help_text(field: Field[Any], text: str) -> str:
-    """The field's help with its dataclass default appended, unless the default is empty or off."""
+def _get_help_text(field: Field[Any], text: str) -> str:
+    """The field's help with its dataclass default appended, unless it has none or the default is empty or off."""
     if field.default_factory is not MISSING:
         default = field.default_factory()
     else:
         default = field.default
     if isinstance(default, list):
         default = " ".join(str(item) for item in default)
-    if not default:
+    if default is MISSING or not default:
         return text
     return f"{text} (default: {default})"
 
@@ -188,7 +189,7 @@ def _add_params_args(
     for field in fields(cls):
         flag = "--" + field.name.replace("_", "-")
         dest = "params_" + field.name
-        help_text = _help_text(field, help_texts[field.name])
+        help_text = _get_help_text(field, help_texts[field.name])
         if field.type is bool:
             parser.add_argument(flag, dest=dest, action="store_true", help=help_text)
             continue
@@ -233,7 +234,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     sub = parser.add_subparsers(dest="command")
 
-    sub.add_parser("clean", help="remove build/ directory")
+    sub.add_parser("clean", help="remove everything under build/ but its lock file")
 
     fmt_parser = sub.add_parser(
         "fmt", help="format the C++ sources with clang-format and the Python with black"
@@ -273,9 +274,14 @@ def _build_parser() -> argparse.ArgumentParser:
     build_parser = sub.add_parser("build", help="build the project (default command)")
     build_parser.add_argument("targets", nargs="*", help="CMake targets to build")
 
-    test_parser = sub.add_parser("test", help="build then run tests with ctest")
+    test_parser = sub.add_parser(
+        "test", help="build then run tests with ctest", allow_abbrev=False
+    )
     test_parser.add_argument(
         "-R", "--tests-regex", help="run only tests whose name matches the regex"
+    )
+    test_parser.add_argument(
+        "-E", "--exclude-regex", help="skip tests whose name matches the regex"
     )
     test_parser.add_argument(
         "-N",
@@ -291,12 +297,19 @@ def _build_parser() -> argparse.ArgumentParser:
         help="per-test timeout in seconds (default: 180, 0=none)",
     )
     test_parser.add_argument(
+        "--repeat",
+        metavar="MODE:COUNT",
+        help="ctest's repeat, e.g. until-fail:100 to rerun each test until it fails",
+    )
+    test_parser.add_argument(
         "--coverage",
         action="store_true",
         help="instrument with coverage, run tests, and generate an HTML report",
     )
 
-    bench_parser = sub.add_parser("bench", help="build then run benchmarks")
+    bench_parser = sub.add_parser(
+        "bench", help="build then run benchmarks", allow_abbrev=False
+    )
     bench_parser.add_argument(
         "-R", "--tests-regex", help="run only benchmarks whose name matches the regex"
     )
@@ -312,6 +325,11 @@ def _build_parser() -> argparse.ArgumentParser:
         type=int,
         metavar="SECONDS",
         help="per-binary timeout in seconds (default: 180, 0=none)",
+    )
+    bench_parser.add_argument(
+        "--flamegraph",
+        action="store_true",
+        help="run each matched benchmark binary under silk's BPF profiler and render an on-CPU + off-CPU flamegraph",
     )
 
     perf_parser = sub.add_parser(
@@ -422,14 +440,23 @@ def _run_command(args: argparse.Namespace, extra: list[str], preset: str) -> Non
         cmd_test(
             test_preset,
             args.tests_regex,
+            args.exclude_regex,
             args.show_only,
             args.timeout,
+            args.repeat,
             args.coverage,
             extra,
         )
     elif args.command == "bench":
         cmd_build(preset)
-        cmd_bench(preset, args.tests_regex, args.show_only, args.timeout, extra)
+        cmd_bench(
+            preset,
+            args.tests_regex,
+            args.show_only,
+            args.timeout,
+            args.flamegraph,
+            extra,
+        )
     elif args.command == "perf":
         _check_no_extra(extra)
         cmd_perf(
@@ -491,7 +518,16 @@ def main() -> None:
     try:
         _run_command(args, extra, preset)
     except subprocess.CalledProcessError as failure:
-        log.error("command failed: r=%d %s", failure.returncode, failure.cmd)
+        log.error(
+            "command failed: r=%d %s", failure.returncode, shlex.join(failure.cmd)
+        )
+        sys.exit(1)
+    except subprocess.TimeoutExpired as failure:
+        log.error(
+            "command timed out after %.0fs: %s",
+            failure.timeout,
+            shlex.join(failure.cmd),
+        )
         sys.exit(1)
     except KeyboardInterrupt:
         log.error("interrupted")

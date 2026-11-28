@@ -254,6 +254,10 @@ int CrashDumper::runDumper(int requestReadFd) noexcept
         sourceCommand,
         nullptr,
     };
+
+    // gdb prints the dump on its stdout; it goes to stderr with the banner, as installCrashDumper documents.
+    dup2(STDERR_FILENO, STDOUT_FILENO);
+
     execvp("gdb", const_cast<char * const *>(argv));
 
     // exec failed (gdb absent): nothing to dump, but never hang - return so the parent's waitpid returns.

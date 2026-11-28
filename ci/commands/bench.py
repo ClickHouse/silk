@@ -4,6 +4,7 @@ import re
 import sys
 
 from ci.commands.process import ROOT, log, run, run_capture
+from ci.commands.profiler import run_under_profiler
 
 
 def cmd_bench(
@@ -11,6 +12,7 @@ def cmd_bench(
     tests_regex: str | None = None,
     show_only: bool = False,
     timeout: int = 0,
+    flamegraph: bool = False,
     extra: list[str] | None = None,
 ) -> None:
     bin_dir = os.path.join(ROOT, f"build/{preset}/bin")
@@ -20,7 +22,9 @@ def cmd_bench(
         sys.exit(1)
 
     def list_tests(bench: str) -> list[str]:
-        return run_capture(bench, "--benchmark_list_tests").stdout.splitlines()
+        return run_capture(
+            bench, "--benchmark_list_tests", timeout=timeout or None
+        ).stdout.splitlines()
 
     listed = {bench: list_tests(bench) for bench in benches}
     benches = [bench for bench in benches if listed[bench]]
@@ -44,4 +48,8 @@ def cmd_bench(
             args += [f"--benchmark_filter={tests_regex}"]
         if extra:
             args += extra
-        run(*args, timeout=timeout or None)
+
+        if not flamegraph or show_only:
+            run(*args, timeout=timeout or None)
+        else:
+            run_under_profiler(preset, os.path.basename(bench), args, timeout or None)
