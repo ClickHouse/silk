@@ -402,6 +402,8 @@ public:
         uint64_t * result = nullptr;
         uint64_t submitTimestamp = 0;
         uint8_t category = 0;
+        // The result of the operation is a new file descriptor (accept).
+        bool resultIsFd = false;
         // Processor whose io_uring ring holds this SQE; cancelIo must submit
         // the cancel to the same ring to avoid a cross-ring -ENOENT failure.
         uint16_t processorNumber = kInvalidProcessorNumber;
