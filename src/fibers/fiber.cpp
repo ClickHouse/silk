@@ -83,6 +83,35 @@ thread_local Fiber * threadFiber = nullptr;
 // Set for the lifetime of a scheduler thread. A scheduler thread must never block
 // on the proxy path - a blocked scheduler thread stops draining its ring and wedges
 // the processor - so the proxy park fails loud when this is set.
+// With the musl libc bundled in ClickHouse, the file descriptors visible to the program are a
+// pseudorandom encoding of the kernel descriptors, which libc translates in every syscall (see
+// contrib/musl/src/internal/fdmap.h in ClickHouse). The kernel reads the descriptors of io_uring
+// submission entries directly, and returns kernel descriptors in the completions, so they are
+// translated here. The descriptor of the ring itself is created by liburing with a raw syscall
+// and is a kernel descriptor already. toKernelFd returns -1 for a descriptor that is not open,
+// and the operation completes with EBADF.
+#if defined(USE_MUSL)
+static int toKernelFd(int fd) noexcept
+{
+    return ::__musl_fd_to_kernel(fd);
+}
+
+static int fromKernelFd(int kernelFd) noexcept
+{
+    return ::__musl_fd_from_kernel(kernelFd);
+}
+#else
+static int toKernelFd(int fd) noexcept
+{
+    return fd;
+}
+
+static int fromKernelFd(int kernelFd) noexcept
+{
+    return kernelFd;
+}
+#endif
+
 static thread_local bool schedulerThread = false;
 
 Fiber::Fiber(bool isProxyFiber) noexcept
@@ -563,7 +592,7 @@ void FiberScheduler::ProcessorState::enqueueDoorbell() noexcept
         nullptr,
         [this](io_uring_sqe * sqe) noexcept
         {
-            ::io_uring_prep_poll_multishot(sqe, eventFd, POLLIN);
+            ::io_uring_prep_poll_multishot(sqe, toKernelFd(eventFd), POLLIN);
             ::io_uring_sqe_set_data64(sqe, CQE_TAG_DOORBELL);
         }))
     {
@@ -1513,13 +1542,13 @@ void FiberScheduler::read(int fd, iovec * iov, uint32_t iov_len, uint64_t offset
     future->readIov = iov;
     future->readIovLen = iov_len;
 #endif
-    enqueueIo(future, [=](io_uring_sqe * sqe) noexcept { ::io_uring_prep_readv(sqe, fd, iov, iov_len, offset); });
+    enqueueIo(future, [=](io_uring_sqe * sqe) noexcept { ::io_uring_prep_readv(sqe, toKernelFd(fd), iov, iov_len, offset); });
 }
 
 void FiberScheduler::write(int fd, iovec * iov, uint32_t iov_len, uint64_t offset, uint64_t * bytesWritten, IoFuture * future) noexcept
 {
     future->result = bytesWritten;
-    enqueueIo(future, [=](io_uring_sqe * sqe) noexcept { ::io_uring_prep_writev(sqe, fd, iov, iov_len, offset); });
+    enqueueIo(future, [=](io_uring_sqe * sqe) noexcept { ::io_uring_prep_writev(sqe, toKernelFd(fd), iov, iov_len, offset); });
 }
 
 void FiberScheduler::readFixed(
@@ -1531,14 +1560,14 @@ void FiberScheduler::readFixed(
     future->readIov = &future->readIovStorage;
     future->readIovLen = 1;
 #endif
-    enqueueIo(future, [=](io_uring_sqe * sqe) noexcept { ::io_uring_prep_read_fixed(sqe, fd, buf, len, offset, bufIndex); });
+    enqueueIo(future, [=](io_uring_sqe * sqe) noexcept { ::io_uring_prep_read_fixed(sqe, toKernelFd(fd), buf, len, offset, bufIndex); });
 }
 
 void FiberScheduler::writeFixed(
     int fd, const void * buf, uint32_t len, uint64_t offset, int bufIndex, uint64_t * bytesWritten, IoFuture * future) noexcept
 {
     future->result = bytesWritten;
-    enqueueIo(future, [=](io_uring_sqe * sqe) noexcept { ::io_uring_prep_write_fixed(sqe, fd, buf, len, offset, bufIndex); });
+    enqueueIo(future, [=](io_uring_sqe * sqe) noexcept { ::io_uring_prep_write_fixed(sqe, toKernelFd(fd), buf, len, offset, bufIndex); });
 }
 
 void FiberScheduler::registerBuffers(const iovec * iovecs, unsigned count) noexcept
@@ -1559,19 +1588,20 @@ void FiberScheduler::registerBuffers(const iovec * iovecs, unsigned count) noexc
 void FiberScheduler::poll(int fd, uint32_t events, uint64_t * triggeredEvents, IoFuture * future) noexcept
 {
     future->result = triggeredEvents;
-    enqueueIo(future, [=](io_uring_sqe * sqe) noexcept { ::io_uring_prep_poll_add(sqe, fd, events); });
+    enqueueIo(future, [=](io_uring_sqe * sqe) noexcept { ::io_uring_prep_poll_add(sqe, toKernelFd(fd), events); });
 }
 
 void FiberScheduler::connect(int fd, const sockaddr * addr, socklen_t addrlen, IoFuture * future) noexcept
 {
     future->result = nullptr;
-    enqueueIo(future, [=](io_uring_sqe * sqe) noexcept { ::io_uring_prep_connect(sqe, fd, addr, addrlen); });
+    enqueueIo(future, [=](io_uring_sqe * sqe) noexcept { ::io_uring_prep_connect(sqe, toKernelFd(fd), addr, addrlen); });
 }
 
 void FiberScheduler::accept(int fd, sockaddr * addr, socklen_t * addrlen, int flags, uint64_t * acceptedFd, IoFuture * future) noexcept
 {
     future->result = acceptedFd;
-    enqueueIo(future, [=](io_uring_sqe * sqe) noexcept { ::io_uring_prep_accept(sqe, fd, addr, addrlen, flags); });
+    future->resultIsFd = true;
+    enqueueIo(future, [=](io_uring_sqe * sqe) noexcept { ::io_uring_prep_accept(sqe, toKernelFd(fd), addr, addrlen, flags); });
 }
 
 void FiberScheduler::splice(
@@ -1587,7 +1617,7 @@ void FiberScheduler::splice(
     future->result = bytesSpliced;
     uint32_t boundedLen = static_cast<uint32_t>(std::min<uint64_t>(len, UINT32_MAX));
     enqueueIo(
-        future, [=](io_uring_sqe * sqe) noexcept { ::io_uring_prep_splice(sqe, fdIn, offsetIn, fdOut, offsetOut, boundedLen, flags); });
+        future, [=](io_uring_sqe * sqe) noexcept { ::io_uring_prep_splice(sqe, toKernelFd(fdIn), offsetIn, toKernelFd(fdOut), offsetOut, boundedLen, flags); });
 }
 
 void FiberScheduler::cancelIo(IoFuture * future) noexcept
@@ -2284,6 +2314,15 @@ __attribute__((noinline)) bool FiberScheduler::handleCompletionQueueSlow(Process
             }
 
             int result = cqe->res;
+            if (std::exchange(future->resultIsFd, false) && result >= 0)
+            {
+                // The kernel has returned a kernel descriptor.
+                result = fromKernelFd(result);
+                if (result < 0)
+                {
+                    result = -EMFILE;
+                }
+            }
             if (result >= 0)
             {
                 if (future->result)
