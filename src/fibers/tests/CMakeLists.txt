@@ -33,8 +33,8 @@ target_link_libraries(fibers-switch-hook-test PRIVATE silk-fibers GTest::gtest)
 gtest_discover_tests(fibers-switch-hook-test
     PROPERTIES RESOURCE_LOCK iouring TIMEOUT_SIGNAL_NAME SIGQUIT TIMEOUT_SIGNAL_GRACE_PERIOD 60)
 
-# fiber-steal-test asserts on SMT-stretch timing, so it runs alone: concurrent
-# test binaries on the same CPUs would distort the compute-fiber durations.
+# fiber-steal-test asserts on compute-fiber placement and discovery latency, so it
+# runs alone: concurrent test binaries on the same CPUs would distort the trials.
 add_executable(fibers-steal-test fiber-steal-test.cpp)
 target_link_libraries(fibers-steal-test PRIVATE silk-fibers GTest::gtest)
 gtest_discover_tests(fibers-steal-test
