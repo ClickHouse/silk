@@ -282,6 +282,9 @@ public:
      */
     static FiberId getCurrentFiberId() noexcept;
 
+    /** Return true if the caller runs inside a fiber's context, false on a non-fiber thread. */
+    static bool isInsideFiber() noexcept { return getCurrentFiberId().raw != 0; }
+
     /**
      * Return the Fiber handle for the calling context.
      * Valid from any context, including non-fiber threads.
