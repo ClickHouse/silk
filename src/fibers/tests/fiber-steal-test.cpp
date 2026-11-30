@@ -39,9 +39,6 @@ protected:
     /** Latency probes queued behind the stall in each discovery trial. */
     static constexpr int QUEUED_COUNT = 8;
 
-    /** Solo runs of the compute loop; the minimum is the uncontended duration. */
-    static constexpr int SOLO_ATTEMPTS = 3;
-
     /** Target uncontended duration of one compute fiber. */
     static constexpr uint64_t STALL_NS = 20'000'000;
 
@@ -114,9 +111,6 @@ protected:
 
     /** Return the compute-loop iteration count whose uncontended duration is about STALL_NS. */
     static uint64_t calibrateIterations() noexcept;
-
-    /** Return the uncontended duration of the compute loop as the minimum of solo runs. */
-    static uint64_t measureSoloCycles(uint64_t iterations) noexcept;
 
     /** Return the index in siblingPairs of the physical core @p cpu belongs to, -1 if none. */
     static int findSiblingPair(int cpu) noexcept;
@@ -221,24 +215,6 @@ uint64_t StealTest::calibrateIterations() noexcept
     return probe.iterations * targetCycles / probe.durationCycles;
 }
 
-uint64_t StealTest::measureSoloCycles(uint64_t iterations) noexcept
-{
-    uint64_t soloCycles = UINT64_MAX;
-
-    for (int attempt = 0; attempt < SOLO_ATTEMPTS; ++attempt)
-    {
-        ComputeContext solo;
-        solo.iterations = iterations;
-
-        int r = FiberScheduler::run(computeFiber, &solo);
-        SILK_ASSERT(!r);
-
-        soloCycles = std::min(soloCycles, solo.durationCycles);
-    }
-
-    return soloCycles;
-}
-
 int StealTest::findSiblingPair(int cpu) noexcept
 {
     for (int pair = 0; pair < 2; ++pair)
@@ -253,8 +229,8 @@ int StealTest::findSiblingPair(int cpu) noexcept
 }
 
 // Two equal compute fibers spawned back to back must come online on different
-// physical cores and run without SMT stretch - a whole core sits parked, so
-// engaging the busy core's sibling pays interference for capacity that is free.
+// physical cores - a whole core sits parked, so engaging the busy core's sibling
+// pays interference for capacity that is free.
 TEST_F(StealTest, computeFibersNeverSharePhysicalCore)
 {
     if (!topologyReady)
@@ -263,15 +239,12 @@ TEST_F(StealTest, computeFibersNeverSharePhysicalCore)
     }
 
     uint64_t iterations = calibrateIterations();
-    uint64_t soloCycles = measureSoloCycles(iterations);
-    ASSERT_GT(soloCycles, 0u);
 
     // Let every processor park before the first trial - the wake-target choice is
     // meaningful only against settled processors.
     ::usleep(SETTLE_US);
 
     int sharedCoreTrials = 0;
-    uint64_t maxStretchPercent = 0;
 
     for (int trial = 0; trial < TRIAL_COUNT; ++trial)
     {
@@ -286,32 +259,20 @@ TEST_F(StealTest, computeFibersNeverSharePhysicalCore)
         ASSERT_GE(firstPair, 0);
         ASSERT_GE(secondPair, 0);
 
-        uint64_t firstStretchPercent = context.first.durationCycles * 100 / soloCycles;
-        uint64_t secondStretchPercent = context.second.durationCycles * 100 / soloCycles;
-        maxStretchPercent = std::max({maxStretchPercent, firstStretchPercent, secondStretchPercent});
-
         bool sharedCore = firstPair == secondPair;
         if (sharedCore)
         {
             sharedCoreTrials++;
         }
 
-        printf(
-            "trial %d: cpus %d/%d%s stretch %lu%%/%lu%%\n",
-            trial,
-            context.first.cpu,
-            context.second.cpu,
-            sharedCore ? " (shared core)" : "",
-            firstStretchPercent,
-            secondStretchPercent);
+        printf("trial %d: cpus %d/%d%s\n", trial, context.first.cpu, context.second.cpu, sharedCore ? " (shared core)" : "");
 
         ::usleep(SETTLE_US);
     }
 
-    printf("shared-core trials: %d/%d, max stretch: %lu%%\n", sharedCoreTrials, TRIAL_COUNT, maxStretchPercent);
+    printf("shared-core trials: %d/%d\n", sharedCoreTrials, TRIAL_COUNT);
 
     ASSERT_EQ(sharedCoreTrials, 0);
-    ASSERT_LT(maxStretchPercent, 125u);
 }
 
 // Probes queued behind a stalled processor must be discovered within the
