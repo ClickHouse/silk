@@ -11,6 +11,8 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <sys/syscall.h>
+
 /**
  * On sysroots without sys/rseq.h we fall back to a minimal in-tree struct rseq
  * matching the kernel UAPI layout (cpu_id_start at offset 0, cpu_id at offset 4)
@@ -158,6 +160,13 @@ static inline uint16_t getCurrentProcessor() noexcept
     // registers the area for every thread before it runs; initialize asserts this at startup.
     struct rseq * rseq = reinterpret_cast<struct rseq *>(getThreadPointer() + __rseq_offset);
     return static_cast<uint16_t>(rseq->cpu_id);
+}
+
+/** Return the kernel thread id of the calling thread; async-signal-safe. */
+static inline pid_t getThreadId() noexcept
+{
+    // A raw syscall, not gettid: glibc declares gettid only from 2.30.
+    return static_cast<pid_t>(::syscall(SYS_gettid));
 }
 
 /** Yield the calling thread's remaining timeslice to the OS scheduler. */
