@@ -219,6 +219,44 @@ TEST(Fiber, getCurrentFiberIdInsideFiber)
     EXPECT_GE(id.counter, 1u) << "fiberCounter starts at 1 to avoid the all-zero sentinel";
 }
 
+// isInsideFiber returns false on a non-fiber thread, also when the thread holds a proxy fiber.
+TEST(Fiber, isInsideFiberOutsideFiber)
+{
+    Fiber * proxyFiber = FiberScheduler::getCurrentFiber();
+    ASSERT_TRUE(proxyFiber);
+    ASSERT_FALSE(FiberScheduler::isInsideFiber());
+}
+
+// isInsideFiber returns true inside a fiber, also after a yield and in thread mode.
+TEST(Fiber, isInsideFiberInsideFiber)
+{
+    struct Params
+    {
+        bool * insideBeforeYield;
+        bool * insideAfterYield;
+        bool * insideThreadMode;
+
+        static int fiberMain(Params * params) noexcept
+        {
+            *params->insideBeforeYield = FiberScheduler::isInsideFiber();
+            FiberScheduler::yield();
+            *params->insideAfterYield = FiberScheduler::isInsideFiber();
+            FiberScheduler::ThreadModeScope scope;
+            *params->insideThreadMode = FiberScheduler::isInsideFiber();
+            return 0;
+        }
+    };
+
+    bool insideBeforeYield;
+    bool insideAfterYield;
+    bool insideThreadMode;
+    int r = FiberScheduler::run(Params::fiberMain, {&insideBeforeYield, &insideAfterYield, &insideThreadMode});
+    ASSERT_EQ(r, 0);
+    ASSERT_TRUE(insideBeforeYield);
+    ASSERT_TRUE(insideAfterYield);
+    ASSERT_TRUE(insideThreadMode);
+}
+
 // Two fibers run back-to-back get distinct ids; counter advances within the same CPU.
 TEST(Fiber, getCurrentFiberIdMonotonic)
 {
