@@ -2,8 +2,10 @@
 
 #include <silk/util/platform.h>
 
+#include <atomic>
 #include <cerrno>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 #include <fcntl.h>
@@ -45,11 +47,17 @@ public:
 private:
     static constexpr int SCRIPT_COMMAND_SIZE = 4200;
 
-    /**
-     * Runs in the forked child: block until poked, then exec gdb to dump the parent. Returns the child's
-     * exit code in the cases where exec does not take over (nothing to dump, or gdb absent).
-     */
+    /** The time gdb gets for the dump when SILK_CRASH_DUMP_TIMEOUT_SECONDS is not set: 5 minutes. */
+    static constexpr int DEFAULT_DUMP_TIMEOUT_SECONDS = 300;
+
+    /** The sleep between two checks for the exit of gdb. */
+    static constexpr int GDB_POLL_INTERVAL_US = 10'000;
+
+    /** Runs in the forked child: block until poked, then run gdb to dump the parent; return the exit code. */
     int runDumper(int requestReadFd) noexcept;
+
+    /** Runs in the dumper: start gdb in a child process to dump the parent; return its pid, or -1 on a failed fork. */
+    pid_t startGdb() noexcept;
 
     /** Build "source <dir-of-our-binary>/crash-dumper.py" into sourceCommand (no compile-time path). */
     void buildSourceCommand() noexcept;
@@ -58,7 +66,7 @@ private:
     int dumpExitCode = 0;
     int requestWriteFd = -1;
     pid_t dumperPid = -1;
-    volatile sig_atomic_t dumpInProgress = 0;
+    std::atomic<pid_t> dumpingThread{0};
     char sourceCommand[SCRIPT_COMMAND_SIZE] = {};
 };
 
@@ -88,7 +96,7 @@ void CrashDumper::install(int dumpSignal, int exitCode) noexcept
     }
 
     // Fork the dumper while still single-threaded - before silk starts its scheduler threads - so the child
-    // is a clean process that only waits on the pipe and execs gdb. O_CLOEXEC keeps the pipe ends from leaking
+    // is a clean process that only waits on the pipe and runs gdb. O_CLOEXEC keeps the pipe ends from leaking
     // into any process the parent later forks and execs, which would hold the dumper alive past the parent.
     pid_t installerPid = getpid();
     pid_t child = fork();
@@ -123,8 +131,7 @@ void CrashDumper::install(int dumpSignal, int exitCode) noexcept
     int p = prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0);
     SILK_UNUSED(p);
 
-    // Run the handler on an alternate stack so a stack-overflow SIGSEGV can still enter it; SA_RESETHAND
-    // restores the default disposition before any re-entry on the same signal.
+    // Run the handler on an alternate stack so a stack-overflow SIGSEGV can still enter it.
     static char alternateStack[64 * 1024];
     stack_t signalStack;
     signalStack.ss_sp = alternateStack;
@@ -135,9 +142,17 @@ void CrashDumper::install(int dumpSignal, int exitCode) noexcept
     struct sigaction action = {};
     sigemptyset(&action.sa_mask);
     action.sa_handler = crashSignalTrampoline;
-    action.sa_flags = SA_ONSTACK | SA_RESETHAND;
+    action.sa_flags = SA_ONSTACK;
 
+    // The handler blocks every handled signal: a signal from outside during a dump then goes to another thread and
+    // waits there, where on the dumping thread it would end the process mid-dump.
     static const int crashSignals[] = {SIGSEGV, SIGABRT, SIGBUS, SIGFPE, SIGILL};
+    sigaddset(&action.sa_mask, dumpSignal);
+    for (int signalNumber : crashSignals)
+    {
+        sigaddset(&action.sa_mask, signalNumber);
+    }
+
     for (int signalNumber : crashSignals)
     {
         sigaction(signalNumber, &action, nullptr);
@@ -150,15 +165,28 @@ void CrashDumper::install(int dumpSignal, int exitCode) noexcept
 
 void CrashDumper::handleSignal(int signalNumber) noexcept
 {
-    // A second fatal signal while a dump is running: give up dumping and let the default action take the
-    // process down.
-    if (dumpInProgress)
+    // A fatal signal on another thread while a dump runs waits for the dumping thread to end the process; a
+    // second one on the dumping thread gives the dump up and lets the default action take the process down.
+    pid_t threadId = getThreadId();
+    pid_t owner = 0;
+    while (!dumpingThread.compare_exchange_weak(owner, threadId) && !owner)
     {
+    }
+
+    if (owner)
+    {
+        if (owner != threadId)
+        {
+            for (;;)
+            {
+                pause();
+            }
+        }
+
         signal(signalNumber, SIG_DFL);
         raise(signalNumber);
         return;
     }
-    dumpInProgress = 1;
 
     // Async-signal-safe only: poke the pre-forked dumper and wait for it to finish (it attaches gdb, dumps,
     // detaches, and exits). No fork / exec / stdio here.
@@ -235,15 +263,66 @@ int CrashDumper::runDumper(int requestReadFd) noexcept
         return 0;
     }
 
-    const char banner[] = "\n=== crash-dumper: dumping process state via gdb ===\n";
-    ssize_t bannerWritten = write(STDERR_FILENO, banner, sizeof(banner) - 1);
-    SILK_UNUSED(bannerWritten);
+    // SILK_CRASH_DUMP_TIMEOUT_SECONDS set: gdb gets that time for the dump, not the default.
+    const char * timeoutText = std::getenv("SILK_CRASH_DUMP_TIMEOUT_SECONDS");
+    int dumpTimeoutSeconds = timeoutText ? std::atoi(timeoutText) : 0;
+    if (dumpTimeoutSeconds <= 0)
+    {
+        dumpTimeoutSeconds = DEFAULT_DUMP_TIMEOUT_SECONDS;
+    }
 
-    // gdb attaches to the parent and sources crash-dumper.py (OS-thread backtraces + the silk fiber list).
-    // exec replaces us with gdb; when gdb exits the parent's waitpid returns.
+    // A dump without the END line was cut off by the end of the process. The dumper writes only while gdb does
+    // not run, so the lines of the two do not mix.
+    const char frameLine[] = "\n===== crash-dumper: dumping process state via gdb (with %d seconds timeout) %s =====\n";
+    dprintf(STDERR_FILENO, frameLine, dumpTimeoutSeconds, "BEGIN");
+
+    pid_t gdbPid = startGdb();
+    if (gdbPid < 0)
+    {
+        dprintf(STDERR_FILENO, "crash-dumper: could not fork gdb\n");
+        return 1;
+    }
+
+    // waitpid has no timeout, so poll for the exit of gdb until the deadline. pidfd_open + poll would wait with a
+    // timeout and no polling, but needs Linux 5.3, and glibc has the wrapper only from 2.36.
+    uint64_t deadlineNs = getTimeNanoseconds() + dumpTimeoutSeconds * 1'000'000'000ULL;
+    while (waitpid(gdbPid, nullptr, WNOHANG) == 0)
+    {
+        if (getTimeNanoseconds() < deadlineNs)
+        {
+            usleep(GDB_POLL_INTERVAL_US);
+            continue;
+        }
+
+        // The killed gdb can leave the SIGSTOP of an unfinished attach pending on the parent; SIGCONT discards it.
+        kill(gdbPid, SIGKILL);
+        waitpid(gdbPid, nullptr, 0);
+        kill(getppid(), SIGCONT);
+        dprintf(STDERR_FILENO, "crash-dumper: gdb did not finish the dump in %d seconds\n", dumpTimeoutSeconds);
+        break;
+    }
+
+    dprintf(STDERR_FILENO, frameLine, dumpTimeoutSeconds, "END");
+    return 0;
+}
+
+pid_t CrashDumper::startGdb() noexcept
+{
+    // gdb runs in a child of the dumper: while gdb is attached every parent thread is in a ptrace stop, so only
+    // the dumper can end a gdb that stalls.
     char parentPidText[16];
     std::snprintf(parentPidText, sizeof(parentPidText), "%d", getppid());
 
+    pid_t gdbPid = fork();
+    if (gdbPid != 0)
+    {
+        return gdbPid;
+    }
+
+    // Die with the dumper, as the dumper dies with the parent.
+    prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0);
+
+    // gdb attaches to the parent and sources crash-dumper.py (OS-thread backtraces + the silk fiber list).
     const char * argv[] = {
         "gdb",
         "-p",
@@ -260,11 +339,11 @@ int CrashDumper::runDumper(int requestReadFd) noexcept
 
     execvp("gdb", const_cast<char * const *>(argv));
 
-    // exec failed (gdb absent): nothing to dump, but never hang - return so the parent's waitpid returns.
+    // exec failed (gdb absent): nothing to dump, but never hang - exit so the dumper's waitpid returns.
     const char message[] = "crash-dumper: could not exec gdb\n";
     ssize_t written = write(STDERR_FILENO, message, sizeof(message) - 1);
     SILK_UNUSED(written);
-    return 127;
+    _exit(127);
 }
 
 void installCrashDumper(int dumpSignal, int exitCode) noexcept
