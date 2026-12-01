@@ -1619,7 +1619,9 @@ void FiberScheduler::splice(
     future->result = bytesSpliced;
     uint32_t boundedLen = static_cast<uint32_t>(std::min<uint64_t>(len, UINT32_MAX));
     enqueueIo(
-        future, [=](io_uring_sqe * sqe) noexcept { ::io_uring_prep_splice(sqe, toKernelFd(fdIn), offsetIn, toKernelFd(fdOut), offsetOut, boundedLen, flags); });
+        future,
+        [=](io_uring_sqe * sqe) noexcept
+        { ::io_uring_prep_splice(sqe, toKernelFd(fdIn), offsetIn, toKernelFd(fdOut), offsetOut, boundedLen, flags); });
 }
 
 void FiberScheduler::cancelIo(IoFuture * future) noexcept
