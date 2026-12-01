@@ -28,8 +28,8 @@ target_link_options(bpftool PRIVATE -fno-sanitize=all)
 
 # BPFTOOL_WITHOUT_SKELETONS turns the prog-profile / pid-iter paths (which
 # depend on bpftool's own bootstrap-built skel headers) into stubs. The
-# remaining commands -- including `btf dump` and `gen skeleton` that silk
-# uses -- compile without needing a bootstrap stage.
+# remaining commands - including `gen skeleton`, which silk uses - compile
+# without needing a bootstrap stage.
 target_compile_definitions(bpftool PRIVATE
     BPFTOOL_WITHOUT_SKELETONS
     BPFTOOL_VERSION="7.5.0"

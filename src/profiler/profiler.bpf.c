@@ -1,8 +1,29 @@
-#include <vmlinux.h>
+#include <stdbool.h>
 
+#include <linux/bpf.h>
+#include <linux/bpf_perf_event.h>
+#include <linux/types.h>
+
+// The libbpf headers use the uapi types, so they follow them.
 #include <bpf/bpf_core_read.h>
 #include <bpf/bpf_helpers.h>
 #include <bpf/bpf_tracing.h>
+
+// The kernel's integer type names.
+typedef __u8 u8;
+typedef __u32 u32;
+typedef __s32 s32;
+typedef __u64 u64;
+
+/** The task_struct fields the sched_switch handler reads; CO-RE relocates them against the running kernel. */
+struct task_struct
+{
+    /** The thread id. */
+    int pid;
+
+    /** The process id. */
+    int tgid;
+} __attribute__((preserve_access_index));
 
 const volatile u32 target_tgid = 0;
 const volatile u8 kernel_stacks = 0;

@@ -152,18 +152,12 @@ int main(int argc, char ** argv)
         return r;
     }
 
-    if (kernelStacks)
+    bool hasSyslog = hasCapability(CAP_SYSLOG);
+
+    if (kernelStacks && !hasSyslog)
     {
-        // Read kernel symbols if has capability
-        if (hasCapability(CAP_SYSLOG))
-        {
-            symbolizer.readKallsyms();
-        }
-        else
-        {
-            SILK_WARN("CAP_SYSLOG missing -- kernel frames will appear as hex addresses");
-            SILK_WARN("run once: sudo setcap cap_bpf,cap_perfmon,cap_syslog+eip %s", argv[0]);
-        }
+        SILK_WARN("CAP_SYSLOG missing -- kernel frames will appear as hex addresses");
+        SILK_WARN("run once: sudo setcap cap_bpf,cap_perfmon,cap_syslog+eip %s", argv[0]);
     }
 
     Profiler profiler(targetPid, sampleHz, kernelStacks, oncpu, offcpu);
@@ -190,6 +184,13 @@ int main(int argc, char ** argv)
     profiler.stop();
 
     SILK_INFO("collecting results...");
+
+    // Read kernel symbols if has capability
+    if (kernelStacks && hasSyslog)
+    {
+        symbolizer.readKallsyms();
+    }
+
     try
     {
         profiler.emitFoldedStacks(&symbolizer);

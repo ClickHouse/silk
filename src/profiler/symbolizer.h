@@ -18,11 +18,10 @@ public:
     // Returns 0 on success, errno on failure.
     int readMappings(uint32_t pid) noexcept;
 
-    // Reads /proc/self/maps to record the profiler's own load base per DSO.
-    // Required for resolving shared-library symbols: backtrace_create_state stores
-    // them at the profiler's runtime addresses, so we translate target addresses
-    // via: profiler_base + (addr - target_base + target_file_offset).
-    // Returns 0 on success, errno on failure.
+    /**
+     * Reads /proc/self/maps to record the profiler's own load base per DSO. libbacktrace stores shared-library symbols
+     * at the profiler's runtime addresses: profiler_base + (addr - target_base + target_elf_start). Returns 0 or errno.
+     */
     int readSelfMappings() noexcept;
 
     // Reads /proc/kallsyms for kernel symbol resolution (requires CAP_SYSLOG).
@@ -48,7 +47,8 @@ private:
     {
         uint64_t start;
         uint64_t end;
-        uint64_t fileOffset;
+        /** The ELF virtual address the mapping starts at. */
+        uint64_t elfStart;
         std::string path;
     };
 
@@ -62,10 +62,13 @@ private:
     static void syminfoCallback(void * data, uintptr_t pc, const char * symname, uintptr_t symval, uintptr_t symsize);
     static int pcinfoCallback(void * data, uintptr_t pc, const char * filename, int lineno, const char * function);
 
+    /** Returns the ELF virtual address of fileOffset in path's executable segment; fileOffset when none holds it. */
+    static uint64_t readElfStart(const char * path, uint64_t fileOffset) noexcept;
+
     std::vector<Mapping> mappings;
     std::unordered_map<std::string, backtrace_state *> states;
     std::unordered_map<uint64_t, std::string> cache;
     std::vector<std::pair<uint64_t, std::string>> kallsyms; // sorted by address
-    // path -> profiler's load base (map_start - file_offset) from /proc/self/maps
+    /** path -> profiler's load base (map_start - elf_start) from /proc/self/maps */
     std::unordered_map<std::string, uint64_t> selfBase;
 };
