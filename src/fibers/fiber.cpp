@@ -89,16 +89,18 @@ thread_local Fiber * threadFiber = nullptr;
 // submission entries directly, and returns kernel descriptors in the completions, so they are
 // translated here. The descriptor of the ring itself is created by liburing with a raw syscall
 // and is a kernel descriptor already. toKernelFd returns -1 for a descriptor that is not open,
-// and the operation completes with EBADF.
+// and the operation completes with EBADF. fromNewKernelFd takes a descriptor that the kernel has
+// just created (the result of accept), which nothing else refers to yet: if it is too large to
+// have a descriptor of the program, libc closes it, and the function returns -1 and sets errno.
 #if defined(USE_MUSL)
 static int toKernelFd(int fd) noexcept
 {
     return ::__musl_fd_to_kernel(fd);
 }
 
-static int fromKernelFd(int kernelFd) noexcept
+static int fromNewKernelFd(int kernelFd) noexcept
 {
-    return ::__musl_fd_from_kernel(kernelFd);
+    return ::__musl_new_fd_from_kernel(kernelFd);
 }
 #else
 static int toKernelFd(int fd) noexcept
@@ -106,7 +108,7 @@ static int toKernelFd(int fd) noexcept
     return fd;
 }
 
-static int fromKernelFd(int kernelFd) noexcept
+static int fromNewKernelFd(int kernelFd) noexcept
 {
     return kernelFd;
 }
@@ -2316,11 +2318,12 @@ __attribute__((noinline)) bool FiberScheduler::handleCompletionQueueSlow(Process
             int result = cqe->res;
             if (std::exchange(future->resultIsFd, false) && result >= 0)
             {
-                // The kernel has returned a kernel descriptor.
-                result = fromKernelFd(result);
+                // The kernel has returned a new kernel descriptor. If it cannot be used by the
+                // program, it is closed already, and the operation completes with the error.
+                result = fromNewKernelFd(result);
                 if (result < 0)
                 {
-                    result = -EMFILE;
+                    result = -errno;
                 }
             }
             if (result >= 0)
