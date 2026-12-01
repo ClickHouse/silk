@@ -49,8 +49,7 @@ void __tsan_switch_to_fiber(void * fiber, unsigned flags);
 #    define TSAN_MUTEX_POST_LOCK_SHARED(addr) __tsan_mutex_post_lock(addr, __tsan_mutex_read_lock, 0)
 #    define TSAN_MUTEX_PRE_TRY_LOCK_SHARED(addr) __tsan_mutex_pre_lock(addr, __tsan_mutex_read_lock | __tsan_mutex_try_lock)
 #    define TSAN_MUTEX_POST_TRY_LOCK_SHARED(addr, acquired) \
-        __tsan_mutex_post_lock(                              \
-            addr, __tsan_mutex_read_lock | __tsan_mutex_try_lock | ((acquired) ? 0 : __tsan_mutex_try_lock_failed), 0)
+        __tsan_mutex_post_lock(addr, __tsan_mutex_read_lock | __tsan_mutex_try_lock | ((acquired) ? 0 : __tsan_mutex_try_lock_failed), 0)
 #    define TSAN_MUTEX_PRE_UNLOCK_SHARED(addr) __tsan_mutex_pre_unlock(addr, __tsan_mutex_read_lock)
 #    define TSAN_MUTEX_POST_UNLOCK_SHARED(addr) __tsan_mutex_post_unlock(addr, __tsan_mutex_read_lock)
 #    define TSAN_MUTEX_PRE_DIVERT(addr) __tsan_mutex_pre_divert(addr, 0)
