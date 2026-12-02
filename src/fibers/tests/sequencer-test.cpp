@@ -493,6 +493,29 @@ TEST(FiberSequencer, advanceNoOp)
     ASSERT_EQ(sequencer.get(), 2u);
 }
 
+// increment by a count advances the counter by it, returns the new value and wakes the waiters it reaches.
+TEST(FiberSequencer, incrementByACountWakesTheReachedWaiters)
+{
+    FiberSequencer sequencer;
+    FiberSequencer::Future reached;
+    FiberSequencer::Future beyond;
+    sequencer.wait(2, &reached);
+    sequencer.wait(5, &beyond);
+
+    uint64_t value = sequencer.increment(3);
+    ASSERT_EQ(value, 3u);
+    int r = reached.wait();
+    ASSERT_EQ(r, 0);
+    int result;
+    bool set = beyond.isSet(&result);
+    ASSERT_FALSE(set);
+
+    value = sequencer.increment(2);
+    ASSERT_EQ(value, 5u);
+    r = beyond.wait();
+    ASSERT_EQ(r, 0);
+}
+
 // advance to a value > current counter moves the counter and returns true.
 TEST(FiberSequencer, advanceForward)
 {
