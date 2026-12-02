@@ -1,6 +1,7 @@
 #pragma once
 
 #include <silk/fibers/future.h>
+#include <silk/util/assert.h>
 #include <silk/util/stack.h>
 #include <silk/util/tree.h>
 
@@ -20,6 +21,8 @@ namespace silk
  * is woken with ECANCELED and every subsequent unreached wait completes with
  * ECANCELED without suspending, while the counter (and increment / advance)
  * keeps working - a wait at a reached token still returns 0.
+ *
+ * The counter and every token are 64-bit totals that never wrap.
  */
 class FiberSequencer
 {
@@ -93,12 +96,13 @@ public:
     }
 
     /**
-     * Increment the counter and wake all futures whose token has been reached.
+     * Increment the counter by @p count and wake all futures whose token has been reached.
      * Returns the new counter value.
      */
-    uint64_t increment() noexcept
+    uint64_t increment(uint64_t count = 1) noexcept
     {
-        uint64_t current = counter.fetch_add(1, std::memory_order_release) + 1;
+        uint64_t current = counter.fetch_add(count, std::memory_order_release) + count;
+        SILK_ASSERT_DEBUG(current >= count, "a sequencer counter wrapped: count=%lu", count);
         drain();
         return current;
     }
