@@ -402,7 +402,8 @@ public:
         uint64_t * result = nullptr;
         uint64_t submitTimestamp = 0;
         uint8_t category = 0;
-        // The result of the operation is a new file descriptor (accept).
+        // The result of the operation is a new file descriptor (accept). Set by every
+        // submission, so a future that is used again does not keep it from another operation.
         bool resultIsFd = false;
         // Processor whose io_uring ring holds this SQE; cancelIo must submit
         // the cancel to the same ring to avoid a cross-ring -ENOENT failure.
@@ -767,7 +768,7 @@ private:
     static void enterThreadModeSuspendCallback(Fiber * fiber, void * context) noexcept;
     static void exitThreadModeSuspendCallback(Fiber * fiber, void * context) noexcept;
     template <typename Setup>
-    static void enqueueIo(IoFuture * future, Setup && setup) noexcept;
+    static void enqueueIo(IoFuture * future, Setup && setup, bool resultIsFd = false) noexcept;
     static void cancelIo(IoFuture * future) noexcept;
     static void cancelSleep(SleepFuture * future) noexcept;
     static void runScheduler(ProcessorState * processor) noexcept;

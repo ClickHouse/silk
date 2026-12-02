@@ -1508,8 +1508,9 @@ void FiberScheduler::releaseWaiters(uint64_t key) noexcept
 }
 
 template <typename Setup>
-void FiberScheduler::enqueueIo(IoFuture * future, Setup && setup) noexcept
+void FiberScheduler::enqueueIo(IoFuture * future, Setup && setup, bool resultIsFd) noexcept
 {
+    future->resultIsFd = resultIsFd;
     ProcessorState * processor;
     for (;;)
     {
@@ -1600,8 +1601,7 @@ void FiberScheduler::connect(int fd, const sockaddr * addr, socklen_t addrlen, I
 void FiberScheduler::accept(int fd, sockaddr * addr, socklen_t * addrlen, int flags, uint64_t * acceptedFd, IoFuture * future) noexcept
 {
     future->result = acceptedFd;
-    future->resultIsFd = true;
-    enqueueIo(future, [=](io_uring_sqe * sqe) noexcept { ::io_uring_prep_accept(sqe, toKernelFd(fd), addr, addrlen, flags); });
+    enqueueIo(future, [=](io_uring_sqe * sqe) noexcept { ::io_uring_prep_accept(sqe, toKernelFd(fd), addr, addrlen, flags); }, true);
 }
 
 void FiberScheduler::splice(
@@ -2316,7 +2316,7 @@ __attribute__((noinline)) bool FiberScheduler::handleCompletionQueueSlow(Process
             }
 
             int result = cqe->res;
-            if (std::exchange(future->resultIsFd, false) && result >= 0)
+            if (future->resultIsFd && result >= 0)
             {
                 // The kernel has returned a new kernel descriptor. If it cannot be used by the
                 // program, it is closed already, and the operation completes with the error.
