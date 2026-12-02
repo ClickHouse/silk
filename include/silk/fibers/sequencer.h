@@ -93,12 +93,12 @@ public:
     }
 
     /**
-     * Increment the counter and wake all futures whose token has been reached.
+     * Increment the counter by @p count and wake all futures whose token has been reached.
      * Returns the new counter value.
      */
-    uint64_t increment() noexcept
+    uint64_t increment(uint64_t count = 1) noexcept
     {
-        uint64_t current = counter.fetch_add(1, std::memory_order_release) + 1;
+        uint64_t current = counter.fetch_add(count, std::memory_order_release) + count;
         drain();
         return current;
     }
