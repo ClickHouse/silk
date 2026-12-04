@@ -32,7 +32,7 @@ Each iteration always runs both `handleReadyQueue` and `runServiceLoop`, regardl
 
 If the own CPU has nothing to do, `runStealLoop` is attempted next. If all three produce nothing, the thread enters the spin/sleep phase.
 
-When idle, `parkThread` calls `io_uring_enter2` - with a `waitNs` timeout inside the processor prefix, with no timeout outside it; a fiber woken from another CPU rings the target's doorbell: the waker fills an `IORING_OP_MSG_RING` SQE on its own ring that posts a CQE straight into the target's ring and wakes its `io_uring_enter2` (`postWakeup`). A sleep or cancel request and the stop write the eventfd instead, which is polled persistently in the ring (`IORING_POLL_ADD_MULTI`) and also produces a CQE (`wakeThread`).
+When idle, `parkThread` calls `io_uring_enter2` with a `waitNs` timeout. Only a processor right of the standby that has ramped to `Options::maxWaitNs`, with no pending SQEs and no sleep deadline bounding the park, parks with no timeout; the standby and every other park stay timed. A fiber woken from another CPU rings the target's doorbell: the waker fills an `IORING_OP_MSG_RING` SQE on its own ring that posts a CQE straight into the target's ring and wakes its `io_uring_enter2` (`postWakeup`). A sleep or cancel request and the stop write the eventfd instead, which is polled persistently in the ring (`IORING_POLL_ADD_MULTI`) and also produces a CQE (`wakeThread`).
 
 ---
 
@@ -205,7 +205,7 @@ The deadline is shared across all candidates and all fiber steals, bounding tota
 - `waitNs` starts at `Options::initialWaitNs` (1 us) and doubles each idle iteration up to `Options::maxWaitNs` (10 ms).
 - While `waitNs < Options::spinThresholdNs` (20 us): `spinWait` runs 64 x `cpuPause` iterations (~2 us) checking `hasWork`.
 - Once `waitNs >= Options::spinThresholdNs`: `parkThread` calls `io_uring_enter2` with a `waitNs` timeout. The timed wait ensures sleeping prefix processors wake periodically to attempt stealing even without an explicit wakeup.
-- A processor outside the prefix that has ramped to `Options::maxWaitNs` with no pending SQEs parks with no timeout - wakeups are doorbell-driven; the standby keeps the timed cadence instead (see Processor Prefix).
+- A processor outside the prefix that has ramped to `Options::maxWaitNs` with no pending SQEs and no sleep deadline bounding the park parks with no timeout - wakeups are doorbell-driven; the standby keeps the timed cadence instead (see Processor Prefix).
 
 Any productive iteration resets `waitNs` back to `Options::initialWaitNs`.
 
@@ -213,7 +213,7 @@ Any productive iteration resets `waitNs` back to `Options::initialWaitNs`.
 
 ## Processor Prefix
 
-**The scheduler runs on a processor prefix sized to load.** Processors are ordered whole cores first, HT siblings after; the prefix of that order is the awake set. Processors inside the prefix park timed (capped at `Options::maxWaitNs`) and steal from each other; processors outside park with no timeout and hold no work. The scheduler boots at full width and decays; a fully idle scheduler decays to one processor plus the standby poller - the width floors at one. The timed park is the only way parked neighbors learn about stealable backlog, so scoping it to the prefix removes the idle fleet's polling (each park pays kernel newidle balancing) and concentrates small loads on few cores, where every extra awake core inserts park/doorbell round trips into the commit path.
+**The scheduler runs on a processor prefix sized to load.** Processors are ordered whole cores first, HT siblings after; the prefix of that order is the awake set. Processors inside the prefix park timed (capped at `Options::maxWaitNs`) and steal from each other; processors outside hold no work and, once fully idle, park with no timeout - except the standby, the first of them, which keeps timed parks. The scheduler boots at full width and decays; a fully idle scheduler decays to one processor plus the standby poller - the width floors at one. The timed park is the only way parked neighbors learn about stealable backlog, so scoping it to the prefix removes the idle fleet's polling (each park pays kernel newidle balancing) and concentrates small loads on few cores, where every extra awake core inserts park/doorbell round trips into the commit path.
 
 **One time constant governs the width.** `Options::maxWaitNs` is the park backoff cap, the backlog age that grows the prefix, and the wait-outcome window that shrinks it. `Options::disableCpuAdjust` pins the width at full for static-width baselines.
 
