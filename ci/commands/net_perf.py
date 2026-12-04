@@ -139,7 +139,14 @@ def cmd_net_perf(preset: str, engine: NetPerfEngine, params: NetPerfParams) -> N
     server_cpus, client_cpus = cpu_split(params.server_cpus, params.client_cpus)
 
     server: subprocess.Popen[str] | None = None
-    if params.host in ("127.0.0.1", "localhost"):
+    local = params.host in ("127.0.0.1", "localhost")
+    if (params.trace or params.trace_out or params.trace_slots) and not local:
+        log.error(
+            "--trace, --trace-out and --trace-slots trace the local server; host %s runs none",
+            params.host,
+        )
+        sys.exit(1)
+    if local:
         server = _start_local_server(net_perf, server_cpus, params)
 
     try:

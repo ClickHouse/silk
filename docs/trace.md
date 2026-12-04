@@ -6,9 +6,9 @@ The tracer records scheduler and application events into memory at nanosecond co
 
 **One ring per thread.** Each thread that emits an event writes into its own ring of 32-byte slots, so a probe takes no lock and no atomic read-modify-write. A scheduler thread is pinned, so its ring is the ring of its processor. A steal helper that runs the service loop of a victim writes into its own ring and names the victim in the event arguments. Rings always overwrite the oldest slots.
 
-**Groups and events.** Every event belongs to one group bit of `Tracer::getGroups`. A probe whose group is off is one relaxed load of the group mask and a branch; its arguments are not evaluated. Nothing is recorded by default (`FiberScheduler::Options::traceGroups` is zero). `Tracer::setGroups`, `enableGroups` and `disableGroups` change the mask at run time from any thread, `Tracer::parseGroups` turns group names into a mask, and the gdb command `fiber-trace-groups` sets the mask in a live process. Inside an enabled group, `Tracer::setEvents("SpinWait,StealVisit", false, error)` turns single events off; that check costs a second load only when the group is on.
+**Groups and events.** Every event belongs to one group bit of `Tracer::getGroups`. A probe whose group is off is one relaxed load of the group mask and a branch; its arguments are not evaluated. Nothing is recorded by default (`FiberScheduler::Options::traceGroups` is zero). `Tracer::setGroups`, `enableGroups` and `disableGroups` change the mask at run time from any thread, `Tracer::parseGroups` turns group names into a mask, and the gdb command `fiber-trace-groups` sets the mask in a live process. Inside an enabled group, `Tracer::setEvents("SpinWait,StealVisit", false, error)` turns single events off; that check costs a second load only when the group is on. Event switches are process-wide and survive `Tracer::destroy` and `initialize`. `ThreadAttach`, which marks the owner of a ring, is always recorded.
 
-**Captures.** `Tracer::startCapture(groups)` enables groups and marks a capture start; the readout ignores the records written before it. `Tracer::stopCapture` disables every group, so the rings keep the capture until a dump. The dump carries the history of the last 64 mask changes, so the readout knows which groups covered which time.
+**Captures.** `Tracer::startCapture(groups)` enables groups and marks a capture start; the readout ignores the records written before it. `Tracer::stopCapture` disables every group, so the rings keep the capture until a dump. The dump carries the history of the last 64 changes of the group mask and of the event switches, so the readout knows which groups and events covered which time.
 
 **Compiled out.** `./bb configure --no-trace` (CMake `SILK_TRACE=OFF`) compiles every probe to nothing, and `FiberScheduler::initialize` then sets up no tracer at all: no rings, no thread binding.
 
@@ -32,7 +32,7 @@ There is no running-fiber field. A ring has one writer, so the fiber that runs a
 
 ## Buffers
 
-`FiberScheduler::initialize` initializes the tracer when `Options::traceSchedulerSlots` is not zero. It reserves one ring per processor (`traceSchedulerSlots`, 32768 slots = 1 MiB by default) and one per thread worker (`traceWorkerSlots`, 4096), plus `traceExternalBuffers` (16) rings of `traceExternalSlots` (4096) for other threads: the main thread and application threads that schedule or wait for fibers. Such a thread takes a ring at its first event and returns it at thread exit; the next owner continues the same ring after a `ThreadAttach` record. When no ring is free, the events of that thread are dropped and `Tracer::getMissingBufferCount` counts the thread. Ring memory is mapped at `initialize`, reported to `Options::accountMemoryMapped` like the fiber stacks, and costs memory only as its owner writes it, on the owner's NUMA node; with every group off it costs nothing. `Tracer::destroy` must run after the last probe and the last dump.
+`FiberScheduler::initialize` initializes the tracer when `Options::traceSchedulerSlots` is not zero. It reserves one ring per processor (`traceSchedulerSlots`, 32768 slots = 1 MiB by default) and one per thread worker (`traceWorkerSlots`, 4096), plus `traceExternalBuffers` (16) rings of `traceExternalSlots` (4096) for other threads: the main thread and application threads that schedule or wait for fibers. Such a thread takes a ring at its first event and returns it at thread exit; the next owner continues the same ring after a `ThreadAttach` record. When no ring is free, the events of that thread are dropped and `Tracer::getMissingBufferCount` counts the thread. Ring memory is mapped at `initialize`, reported to `Options::accountMemoryMapped` like the fiber stacks, and costs memory only as its owner writes it, on the owner's NUMA node; with every group off a ring holds only the `ThreadAttach` record of each owner. `Tracer::destroy` must run after the last probe and the last dump.
 
 ## Timestamps
 
@@ -109,9 +109,9 @@ GROUP BY f.fiber_id, r.exec_cpu ORDER BY requests DESC;
 ## Readout
 
 - `Tracer::dump(fd, error)` writes the schemas and every ring; it is safe while other threads emit events, and it drops the slots that were overwritten during the copy.
-- gdb (`src/gdb/fiber.py`): `fiber-dump-trace [--last N] [--cpu C] [--fiber CPU:COUNTER]` prints the newest records merged by time, with suspend callbacks and entry functions named and fibers labeled with their names; `fiber-trace-save PATH` writes a dump from a live process or a core; `fiber-trace-groups [MASK]` shows or sets the mask (a mask set from gdb does not enter the mask history).
-- Every reader takes the slots of each ring in write order and the owner of each record from the ring's `ThreadAttach` records, drops the records before a capture start, and validates the file: a truncated dump, a bad header or a two-slot record without its continuation is reported, not decoded.
-- `./bb trace show DUMP` prints a timeline, `./bb trace stats DUMP` prints the standard analyses (event rates; ready-to-run, run slice, suspended and IO latency; steals and CPU changes; dispatch pass depth; ready queue length at dequeue; width verdicts and changes), and `./bb trace perfetto DUMP` writes a Perfetto trace (`CLOCK_MONOTONIC` timestamps) with a track per thread owner and per fiber, flows from enqueue to run and from IO enqueue to completion, and a width counter. The three share one reconstruction of runs, passes, waits, parks and IO operations, made on the whole dump; their `--fiber`, `--cpu`, `--event`, `--begin` and `--end` filters apply to its result. `--binary` names the suspend callbacks and entry functions from the symbols of the executable that wrote the dump.
+- gdb (`src/gdb/fiber.py`): `fiber-dump-trace [--last N] [--cpu C] [--fiber CPU:COUNTER]` prints the newest records merged by time, with suspend callbacks and entry functions named and fibers labeled with their names; `fiber-trace-save PATH` writes a dump from a live process or a core (its snapshot is the newest committed record); `fiber-trace-groups [MASK]` shows or sets the mask (a mask set from gdb does not enter the mask history).
+- Every reader takes the slots of each ring in write order and the owner of each record from the ring's `ThreadAttach` records, drops the records before a capture start, treats coverage as unknown after the moment the dump read the schemas and the history (the `snapshot` line), and validates the file: a truncated dump, a bad header or a two-slot record without its continuation is reported, not decoded.
+- `./bb trace show DUMP` prints a timeline, `./bb trace stats DUMP` prints the standard analyses (event rates; ready-to-run, run slice, suspended and IO latency; steals and CPU changes; dispatch pass depth; ready queue length at dequeue, an estimate; width verdicts and changes), and `./bb trace perfetto DUMP` writes a Perfetto trace (`CLOCK_MONOTONIC` timestamps) with a track per thread owner and per fiber, flows from enqueue to run and from IO enqueue to completion, and a width counter. `stats`, `perfetto` and `index` share one reconstruction of runs, passes, waits, parks and IO operations, made on the whole dump; `show` only decodes and filters records. The `--fiber`, `--cpu`, `--event`, `--begin` and `--end` filters apply to its result. `--binary` names the suspend callbacks and entry functions from the symbols of the executable that wrote the dump.
 - `./bb trace index DUMP [--output DB] [--binary PATH]` builds a SQLite database, the query interface for agents and scripts; `./bb trace schema DB [TABLE]` describes it, `./bb trace sql DB 'QUERY'` runs a read-only query and prints TSV, and `./bb trace report DB [NAME] [--show-sql] [--fiber CPU:COUNTER]` lists or runs the stored queries. See below.
 - `./bb simulator CONFIG --trace GROUPS --trace-out PATH` and `./bb -b release net-perf --trace GROUPS --trace-out PATH [--trace-slots N]` record a run and dump it at exit (`--trace-slots` sizes the scheduler rings); `GROUPS` is what `Tracer::parseGroups` takes: `all`, or group names such as `fiber,io,sync,sched,width`.
 
@@ -119,20 +119,20 @@ GROUP BY f.fiber_id, r.exec_cpu ORDER BY requests DESC;
 
 The index is built once per dump and answers questions with plain SQL; it needs only Python's `sqlite3`. It has three layers, and all of them describe themselves in the database: the `doc` table holds the grain of every derived table and the meaning of its columns, `recipe` holds the stored queries.
 
-**Records.** `event` has one row per record: `eid` (the position in TSC, ring, slot order), `ring_id`, `slot` (order by `ring_id, slot` for the exact sequence of one ring: TSC values of different CPUs are not ordered exactly and can step back inside a ring), `epoch_id` (the owning thread, from `ring_epoch`), `type_id`, `ts_ns` (since the first record), `cpu`, and `actor_run_id`, the fiber run during which the record was written in its ring. Every event type of every provider in the dump gets a typed view `ev_<provider>_<event>` with one column per argument: enums as names, fibers as the 64-bit id plus a `_label` column, pointers plus a `_hex` column, processors as NULL for none, text parts joined. An application's events appear without code changes. `mask_change` holds the group mask history.
+**Records.** `event` has one row per record: `eid` (the position in TSC, ring, slot order), `cycles`, `ring_id`, `slot` (order by `ring_id, slot` for the exact sequence of one ring: TSC values of different CPUs are not ordered exactly and can step back inside a ring), `epoch_id` (the owning thread, from `ring_epoch`), `type_id`, `ts_ns` (since the first record), `cpu`, and `actor_run_id`, the fiber run during which the record was written in its ring (NULL also where that run is unknown). Every event type of every provider in the dump gets a typed view `ev_<provider>_<event>` with one column per argument: enums as names, fibers as the 64-bit id plus a `_label` column, pointers plus a `_hex` column, processors as NULL for none, text parts joined. An application's events appear without code changes; a record whose id is in no schema keeps its id and gets no view. `mask_change` holds the history of the group mask and of the event switches, `event_type` marks the events switched off at the dump, and `meta` holds the dump's snapshot time and `complete_from_ns`, the time from which no ring has lost records.
 
 **Scheduler facts.** The indexer reconstructs, each ring in write order:
 
 | table | one row per |
 |---|---|
 | `fiber_run` | run of a fiber, with its source (local pass, steal, worker), victim, dispatch pass, end and suspend callback |
-| `ready_wait` | run with a known enqueue: wait, enqueue kind, the waker run and fiber (for a wake during the suspend callback, the waker of `FiberWakeWhileSuspending`), and the run that held the target CPU (what the fiber waited behind) |
+| `ready_wait` | run with a known enqueue: wait, enqueue kind, the waker run and fiber (for a wake during the suspend callback, the waker of `FiberWakeWhileSuspending`), and the run that held the target CPU (what the fiber waited behind), each with its own quality |
 | `dispatch_pass` | `handleReadyQueue` pass: depth, runs matched, distinct fibers |
 | `io_op` | IO from `IoEnqueue` to the `IoComplete` of the same future, and the CPU that drained the CQE |
 | `park_interval` | park of a scheduler thread |
-| `width_change` (view) | grow or shrink, with the window verdict that voted a `VOTE` grow |
+| `width_change` (view) | grow or shrink, with the window verdict of the same decision for a `VOTE` grow: same ring and TSC, a `GROW` to one more processor; NULL when no recorded verdict matches |
 
-Every fact carries a `quality`, and `doc` lists its values per table: `ok`; `right_open` when the dump ends inside the fact; `left_open` for the first pass of a ring that lost older records; `cut` when a group the fact needs was off during it (FIBER for runs, waits and passes, SCHED for passes and parks, IO for IO operations) or the ring changed owner; `ambiguous` for an IO whose future and processor a later IO reused before it completed. A fact that is not `ok` is reported, never invented.
+Every fact table carries a `quality`, and `doc` lists its values per table: `ok`; `right_open` when the dump ends inside the fact; `left_open` for the first pass of a ring that lost older records; `cut` when a group or an event the fact needs was off during it (FIBER and the run events for runs, waits and passes, SCHED for passes and parks, IO for IO operations), when the history does not cover that time, or when the ring changed owner; `ambiguous` for a wait or an IO that starts before `complete_from_ns`, whose two ends carry the same TSC on different rings, or, for an IO, whose future and processor a later IO reused before it completed. A fact that is not `ok` is reported, never invented.
 
 **Stored queries.** `./bb trace report DB` lists them: `deep-passes`, `pass-fibers`, `ready-p99`, `wakers`, `long-waits`, `wake-pairs`, `width-changes`, `io-latency`, `suspend-reasons`, `cpu-time`. The `fiber` table carries each fiber's `name` and `entry_name`. For example, the fibers behind the passes that win the width grow vote:
 
@@ -153,13 +153,14 @@ Measured on a 36-vCPU Intel Xeon Platinum 8124M VM, release build.
 | case | ns |
 |---|---|
 | loop without a probe | 1.61 |
-| probe, group off | 1.50 |
-| probe on | 12.7 |
-| probe on, TSC passed in (`SILK_TRACE_AT`) | 6.3 |
-| two-slot event on | 14.1 |
+| probe, group off | 1.55 |
+| probe, group on, event off (`setEvents`) | 1.47 |
+| probe on | 12.2 |
+| probe on, TSC passed in (`SILK_TRACE_AT`) | 6.5 |
+| two-slot event on | 14.3 |
 | `Tsc::getCycles` alone | 7.7 |
 
-A disabled probe is a load of the group mask, a bit test and a not-taken branch. An enabled one adds the per-event check, an out-of-line call that finds the thread's ring (out of line, so a fiber that migrates between threads never keeps the previous thread's ring), the claim store and the record. The TSC read is most of an enabled probe, so `FiberRun`, `FiberSwitchOut` and `FiberStop` take the TSC value of the scheduler's `CpuTimer`.
+A disabled probe is a load of the group mask, a bit test and a not-taken branch; a probe whose event is off adds a load of the event switches. An enabled one adds an out-of-line call that finds the thread's ring (out of line, so a fiber that migrates between threads never keeps the previous thread's ring), the claim store and the record. The TSC read is most of an enabled probe, so `FiberRun`, `FiberSwitchOut` and `FiberStop` take the TSC value of the scheduler's `CpuTimer`.
 
 **net-perf** (1000 connections, 10 s, 2 s warmup, RPS of three interleaved runs):
 
@@ -169,4 +170,4 @@ A disabled probe is a load of the group mask, a bit test and a not-taken branch.
 | all | 1630k | 1652k | 1645k |
 | `fiber,sched,width` | 1662k | 1660k | 1688k |
 
-The server records about 10 million events per second at this load, about 6 per request; a third of them are IO records, each with its own TSC read. All groups cost about 2.4% of throughput here, the groups without IO about 0.7%, both within the spread of the untraced runs (2.3%).
+The server records about 10 million events per second at this load, about 6 per request; a third of them are IO records (`IoEnqueue` and `IoComplete` read the TSC, `IoSubmit` reuses the TSC of the submit). On the means of the three runs, all groups cost 2.4% of throughput here, slightly more than the spread of the untraced runs (2.3%); the groups without IO cost 0.7%, within it.

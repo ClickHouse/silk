@@ -251,6 +251,7 @@ def _run_tests():
     _check(anchor != 0, "fiber-trace-save: writes the Tracer::dump anchor address", dump=out)
     schema_end = saved.index(b"\nend\n", 80) + len(b"\nend\n")
     _check(b"\nmask " in saved[80:schema_end], "fiber-trace-save: writes the group mask history", dump=out)
+    _check(b"\nsnapshot " in saved[80:schema_end], "fiber-trace-save: writes the history snapshot", dump=out)
     footers = []
     offset = schema_end
     for _ in cutoffs:

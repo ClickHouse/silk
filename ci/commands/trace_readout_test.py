@@ -25,6 +25,7 @@ from ci.commands.trace import (  # noqa: E402
     load_symbols,
     read_dump,
     _PerfettoExport,
+    _get_fiber_states,
 )
 from ci.commands.trace_facts import Facts, Selection, build_facts  # noqa: E402
 from ci.commands.trace_index import build_index  # noqa: E402
@@ -206,6 +207,13 @@ SCHEMA: list[
             )
         ],
     ),
+    # A second provider named Scheduler, whose FiberRun has other argument types.
+    (
+        "Impostor",
+        0x3000,
+        [(40, "IMPOSTOR")],
+        [("FiberRun", 40, 1, [("fiber", UINT, 1, 0, 64, "")])],
+    ),
     # An application event named like a scheduler event, without its arguments, and a plain 16-bit number.
     (
         "App",
@@ -221,6 +229,9 @@ SCHEMA: list[
         ],
     ),
 ]
+
+# The provider name a SCHEMA entry writes to the dump, where it differs from the entry's key.
+DUMP_PROVIDER_NAMES = {"Impostor": "Scheduler"}
 
 # Id, slot count and arguments of each (provider, event) of SCHEMA.
 EVENTS: dict[
@@ -260,11 +271,14 @@ def write_dump(
     rings: list[tuple[tuple[int, int, int, int, int, int, int], list[bytes]]],
     schema_lines: list[str],
     cpu_type: bool = True,
+    dump_anchor_ns: int = 3000,
 ) -> None:
     """rings: ((first slot, capacity, owner start, thread id, processor, kind, valid from), slots)."""
     lines = []
     for provider, base, groups, events in SCHEMA:
-        lines.append(f"provider {provider} {base} {len(events)}")
+        lines.append(
+            f"provider {DUMP_PROVIDER_NAMES.get(provider, provider)} {base} {len(events)}"
+        )
         lines += [f"group {bit} {name}" for bit, name in groups]
         for offset, (name, group, slot_count, args) in enumerate(events):
             lines.append(
@@ -277,7 +291,7 @@ def write_dump(
     lines += schema_lines + ["end"]
     with open(path, "wb") as out:
         out.write(b"SILKTRC\0" + struct.pack("<IIQ", 1, len(rings), 1_000_000_000))
-        out.write(struct.pack("<QQQ QQQ Q", 0, 0, 0, 3000, 3000, 0, 0))
+        out.write(struct.pack("<QQQ QQQ Q", 0, 0, 0, 3000, dump_anchor_ns, 0, 0))
         out.write(("\n".join(lines) + "\n").encode())
         for (
             first,
@@ -305,17 +319,18 @@ def write_dump(
             out.write(struct.pack("<Q", valid_from))
 
 
-A, B, C, D, E, H, K = (make_fiber(0, counter) for counter in range(1, 8))
-Q, R, S, U, V, W = (make_fiber(1, counter) for counter in range(1, 7))
+A, B, C, D, E, H = (make_fiber(0, counter) for counter in range(1, 7))
+Q, R, S, U, V, W, N, G, T, P, M = (make_fiber(1, counter) for counter in range(1, 12))
 Y, Z = make_fiber(2, 1), make_fiber(2, 2, category=3)
-FUTURE, OTHER_FUTURE, CALLBACK = 0x7000, 0x7100, 0x1234
+FUTURE, OTHER_FUTURE, SECOND_FUTURE, CALLBACK = 0x7000, 0x7100, 0x7200, 0x1234
+UNKNOWN_EVENT_ID = 0x2222
 SCHEDULER, EXTERNAL = 1, 3
 
 
 def build_synthetic_rings() -> (
     list[tuple[tuple[int, int, int, int, int, int, int], list[bytes]]]
 ):
-    """Five rings; the expectations of check_synthetic refer to their slots."""
+    """Six rings; the expectations of check_synthetic refer to their slots."""
     ring0 = [
         encode(1000, 0, "ThreadAttach", [100, 0, SCHEDULER], "Trace"),
         encode(1100, 0, "FiberRun", [A, 0]),
@@ -355,18 +370,31 @@ def build_synthetic_rings() -> (
         encode(1450, 1, "FiberRun", [H, 1]),
         encode(1460, 1, "IoComplete", [5, H], "App"),
         encode(1550, 1, "IoComplete", [6, H], "App"),
-        encode(1710, 1, "FiberRun", [K, 1]),
-        encode(1720, 1, "FiberSwitchOut", [K, CALLBACK]),
+        encode(1710, 1, "FiberRun", [E, 1]),
+        encode(1720, 1, "FiberSwitchOut", [E, CALLBACK]),
         encode(1722, 1, "FiberRun", [Z, 1]),
         encode(1724, 1, "FiberSwitchOut", [Z, CALLBACK]),
         encode(1726, 1, "FiberRun", [Y, 1]),
         encode(1728, 1, "FiberSwitchOut", [Y, CALLBACK]),
         encode(1730, 1, "DispatchPass", [4]),
+        encode(1880, 1, "FiberRun", [G, 1]),
+        encode(1885, 1, "FiberSwitchOut", [G, CALLBACK]),
     ]
+    # A VOTE grow with its verdict at the same TSC, then one without; FiberSwitchOut is switched off
+    # during the run of N.
     ring2 = [
         encode(1000, 2, "ThreadAttach", [102, 2, SCHEDULER], "Trace"),
+        encode(1004, 2, "IoEnqueue", [SECOND_FUTURE, 2, 1, 9]),
+        encode(1010, 2, "WindowVerdict", [0, 2, 1, 0, 0, 3, 0, 1, 3]),
+        encode(1010, 2, "Grow", [2, 2, 0]),
+        encode(1020, 2, "Grow", [3, 2, 0]),
+        encode(1030, 2, "IoComplete", [SECOND_FUTURE, 2, 0]),
+        encode(1840, 2, "FiberRun", [N, 2]),
+        encode(1855, 2, "FiberEnqueue", [G, 1, 1, 0]),
+        encode(1860, 2, "FiberSwitchOut", [N, CALLBACK]),
         encode(1950, 2, "FiberRun", [R, 2]),
         encode(2000, 2, "IoComplete", [1, R], "App"),
+        [struct.pack("<QQQQ", 2001, 2 << 16 | UNKNOWN_EVENT_ID, 0, 0)],
     ]
     bad_name = encode(1820, 3, "FiberName", [W, encode_text("broken")])[:1]
     ring3 = [
@@ -379,8 +407,10 @@ def build_synthetic_rings() -> (
         encode(1810, 3, "FiberCreate", [W, 0x4100]),
         bad_name,
         encode(1830, 3, "FiberCreate", [V, 0x4200]),
+        encode(1950, 3, "FiberEnqueue", [T, INVALID_PROCESSOR, 2, 1]),
         encode(1990, 3, "FiberEnqueue", [S, INVALID_PROCESSOR, 2, 1]),
         encode(2100, 3, "FiberEnqueue", [Q, INVALID_PROCESSOR, 2, 1]),
+        encode(2250, 3, "FiberEnqueue", [P, INVALID_PROCESSOR, 2, 1]),
     ]
     # A wrapped ring: its first valid slot is a continuation, the previous owner's attach is lost.
     ring4 = [
@@ -392,27 +422,48 @@ def build_synthetic_rings() -> (
         encode(2210, 4, "FiberSwitchOut", [Q, CALLBACK]),
         encode(2220, 4, "FiberRun", [S, INVALID_PROCESSOR]),
         encode(2230, 4, "FiberSwitchOut", [S, CALLBACK]),
+        encode(2240, 4, "FiberRun", [T, INVALID_PROCESSOR]),
+        encode(2245, 4, "FiberSwitchOut", [T, CALLBACK]),
+        encode(2250, 4, "FiberRun", [P, INVALID_PROCESSOR]),
+        encode(2255, 4, "FiberSwitchOut", [P, CALLBACK]),
+        encode(2260, 4, "FiberRun", [5], "Impostor"),
+        encode(2261, 4, "IoComplete", [3, P], "App"),
+        encode(2490, 4, "FiberRun", [M, INVALID_PROCESSOR]),
+        encode(2600, 4, "IoComplete", [4, M], "App"),
+    ]
+    # A free ring whose only attach precedes the capture start.
+    ring5 = [
+        encode(920, 5, "ThreadAttach", [400, INVALID_PROCESSOR, EXTERNAL], "Trace"),
+        encode(1003, 5, "IoComplete", [7, A], "App"),
     ]
 
     def flatten(records: list[list[bytes]]) -> list[bytes]:
         return [slot for record in records for slot in record]
 
-    slots0, slots1, slots2, slots3, slots4 = (
-        flatten(ring) for ring in (ring0, ring1, ring2, ring3, ring4)
+    slots0, slots1, slots2, slots3, slots4, slots5 = (
+        flatten(ring) for ring in (ring0, ring1, ring2, ring3, ring4, ring5)
     )
     return [
         ((0, 64, 0, 100, 0, SCHEDULER, 0), slots0),
         ((0, 64, 0, 101, 1, SCHEDULER, 0), slots1),
         ((0, 64, 0, 102, 2, SCHEDULER, 0), slots2),
         ((0, 64, 6, 201, INVALID_PROCESSOR, EXTERNAL, 0), slots3),
-        ((21, 8, 24, 300, INVALID_PROCESSOR, EXTERNAL, 21), slots4),
+        ((21, 16, 24, 300, INVALID_PROCESSOR, EXTERNAL, 21), slots4),
+        ((0, 64, 0, 0, INVALID_PROCESSOR, 0, 0), slots5),
     ]
 
 
+SWITCH_OUT_ID = EVENTS[("Scheduler", "FiberSwitchOut")][0]
+STEAL_ID = EVENTS[("Scheduler", "FiberSteal")][0]
 SYNTHETIC_SCHEMA_LINES = [
+    f"disabled {STEAL_ID}",
     f"mask 0 {ALL_GROUPS}",
     f"mask 1500 {ALL_GROUPS & ~(1 << FIBER_GROUP_BIT)}",
     f"mask 1700 {ALL_GROUPS}",
+    f"switch 1850 {SWITCH_OUT_ID} 0",
+    f"switch 1870 {SWITCH_OUT_ID} 1",
+    f"switch 2300 {STEAL_ID} 0",
+    "snapshot 2500",
     "capture 950",
 ]
 
@@ -432,22 +483,54 @@ def check_synthetic_decode(dump: Dump) -> None:
         "decoding resumes at the slot after a dropped record",
     )
     check(
-        dump.count_dropped_before_capture() == 1,
-        "a record before the capture start is dropped",
+        dump.count_dropped_before_capture() == 2,
+        "the records before the capture start are dropped",
     )
     check(
-        len(dump.rings[4]) == 6,
+        len(dump.rings[4]) == 14,
         "a continuation slot at the start of a wrapped ring is skipped",
     )
     labels = [dump.epochs[record.epoch].get_label() for record in dump.rings[3]]
     check(
-        labels == ["external200"] * 5 + ["external201"] * 5,
+        labels == ["external200"] * 5 + ["external201"] * 7,
         f"a ring owned by two threads in turn splits at the second ThreadAttach ({labels})",
     )
     labels = [dump.epochs[record.epoch].get_label() for record in dump.rings[4]]
     check(
-        labels == ["ring4?"] + ["external300"] * 5,
+        labels == ["ring4?"] + ["external300"] * 13,
         f"records of an owner whose attach is lost have an unknown owner ({labels})",
+    )
+    label = dump.epochs[dump.rings[5][0].epoch].get_label()
+    check(
+        label == "external400",
+        f"an attach before the capture start tells the owner ({label})",
+    )
+    links = [
+        (dump.records[epoch.attach_eid], epoch)
+        for epoch in dump.epochs
+        if epoch.attach_eid is not None
+    ]
+    check(
+        [(epoch.ring, epoch.first_slot) for _, epoch in links]
+        == [(0, 0), (1, 0), (2, 0), (3, 0), (3, 6), (4, 24)]
+        and all(
+            attach.event.role == "ThreadAttach"
+            and attach.buffer == epoch.ring
+            and attach.slot == epoch.first_slot
+            for attach, epoch in links
+        ),
+        "each epoch links its own ThreadAttach record by eid",
+    )
+    unknown = find(dump, 2, 12)
+    check(
+        unknown.event.id == UNKNOWN_EVENT_ID
+        and unknown.event.name == f"unknown({UNKNOWN_EVENT_ID})"
+        and dump.unknown_records == 1,
+        "a record of an id missing from the schema keeps its id",
+    )
+    check(
+        find(dump, 4, 33).event.role == "",
+        "a second provider named Scheduler gets no role for an event with other argument types",
     )
     eids = [record.eid for record in dump.records]
     cycles = [record.cycles for record in dump.records]
@@ -478,14 +561,25 @@ def check_synthetic_decode(dump: Dump) -> None:
 def check_synthetic_facts(dump: Dump, facts: Facts) -> None:
     runs = {(run.record.buffer, run.record.slot): run for run in facts.runs}
     run_a, run_c, run_b, run_e = runs[(0, 1)], runs[(1, 1)], runs[(1, 3)], runs[(0, 6)]
-    run_d1, run_d2, run_h, run_k = (
+    run_d1, run_d2, run_h, run_e2 = (
         runs[(1, 7)],
         runs[(1, 11)],
         runs[(1, 18)],
         runs[(1, 21)],
     )
-    run_z, run_y, run_r = runs[(1, 23)], runs[(1, 25)], runs[(2, 1)]
-    run_q, run_s = runs[(4, 25)], runs[(4, 27)]
+    run_z, run_y, run_r, run_n = (
+        runs[(1, 23)],
+        runs[(1, 25)],
+        runs[(2, 10)],
+        runs[(2, 7)],
+    )
+    run_q, run_s, run_t, run_p = (
+        runs[(4, 25)],
+        runs[(4, 27)],
+        runs[(4, 29)],
+        runs[(4, 31)],
+    )
+    run_g, run_m = runs[(1, 28)], runs[(4, 35)]
     actor = facts.actor
     check(
         actor[find(dump, 0, 2).eid] is run_a,
@@ -501,7 +595,7 @@ def check_synthetic_facts(dump: Dump, facts: Facts) -> None:
         "a run across a FIBER-off period is cut",
     )
     check(
-        run_r.quality == "right_open" and run_r.last.slot == 2,
+        run_r.quality == "right_open" and run_r.last.slot == 12,
         "a run the ring ends inside is right_open",
     )
     check(
@@ -511,6 +605,7 @@ def check_synthetic_facts(dump: Dump, facts: Facts) -> None:
 
     waits = {wait.run.record.eid: wait for wait in facts.ready_waits}
     wait_b = waits[run_b.record.eid]
+    wait_q = waits[run_q.record.eid]
     check(
         wait_b.waker is run_a
         and wait_b.actor is run_a
@@ -553,7 +648,7 @@ def check_synthetic_facts(dump: Dump, facts: Facts) -> None:
             ((0, 9), "ok", [E]),
             ((1, 5), "ok", [C, B]),
             ((1, 13), "ok", [D, D]),
-            ((1, 27), "cut", [H, K, Z, Y]),
+            ((1, 27), "cut", [H, E, Z, Y]),
         ],
         "dispatch passes have exactly their local runs; a pass across a FIBER-off period is cut",
     )
@@ -566,7 +661,7 @@ def check_synthetic_facts(dump: Dump, facts: Facts) -> None:
         "both runs of a pass share it",
     )
     check(
-        run_k.pass_record is find(dump, 1, 27),
+        run_e2.pass_record is find(dump, 1, 27),
         "a run after the FIBER-off period joins the visible pass",
     )
 
@@ -585,6 +680,7 @@ def check_synthetic_facts(dump: Dump, facts: Facts) -> None:
     check(
         ios
         == [
+            (2, 1, "ambiguous", find(dump, 2, 6)),
             (0, 3, "ok", find(dump, 1, 6)),
             (0, 10, "ambiguous", None),
             (0, 11, "ok", find(dump, 1, 14)),
@@ -592,7 +688,52 @@ def check_synthetic_facts(dump: Dump, facts: Facts) -> None:
         ],
         "IO pairs by (future, processor); a reused key closes the older enqueue as ambiguous",
     )
-    check(facts.io_ops[0].actor is run_a, "an IO names the run that issued it")
+    check(facts.io_ops[1].actor is run_a, "an IO names the run that issued it")
+    check(
+        facts.io_ops[0].quality == "ambiguous",
+        "an IO pair that starts before a ring's retained records is ambiguous",
+    )
+    check(
+        run_n.quality == "cut" and run_n.end is None,
+        "a run is cut when FiberSwitchOut is switched off during it",
+    )
+    wait_g = waits[run_g.record.eid]
+    check(
+        wait_g.waker is None
+        and wait_g.waker_quality == "unknown"
+        and wait_g.quality == "cut",
+        "an enqueue after the cut gets no waker, and the waker is unknown",
+    )
+    check(
+        facts.actor[find(dump, 4, 36).eid] is None and run_m.quality == "cut",
+        "a run is cut at the snapshot; later records have no actor",
+    )
+    wait_t, wait_p = waits[run_t.record.eid], waits[run_p.record.eid]
+    check(
+        wait_t.holder is None and wait_t.holder_quality == "ambiguous",
+        "an enqueue at the TSC of a run start on the target CPU has an ambiguous holder",
+    )
+    check(
+        wait_p.quality == "ambiguous",
+        "a ready wait whose enqueue and run have the same TSC in different rings is ambiguous",
+    )
+    check(
+        waits[run_q.record.eid].holder_quality == "unknown"
+        and wait_b.holder_quality == "ok",
+        "a holder past the target ring's last record is unknown",
+    )
+    check(
+        all(run.queue_length is None for run in facts.runs),
+        "queue lengths are unknown in a dump where a ring lost records",
+    )
+    check(
+        [run.migrated for run in (run_e, run_e2, run_b)] == [False, True, False],
+        "a run on another CPU than the fiber's previous run is a migration",
+    )
+    check(
+        facts.coverage.event_off[STEAL_ID] == ([2300], [1 << 64]),
+        "an event switched off later and disabled at the dump is off from the switch on",
+    )
     check(facts.io_unmatched == 1, "a completion without an open operation is counted")
 
 
@@ -620,6 +761,25 @@ def check_synthetic_readers(dump: Dump, facts: Facts, workdir: str) -> None:
         ),
         "--cpu keeps the passes of one CPU",
     )
+    check(
+        any(
+            line.startswith("fibers: ") and " 1 runs on another CPU" in line
+            for line in cpu_filtered
+        ),
+        "--cpu counts a run that arrived from another CPU",
+    )
+    check(
+        any(line.startswith("lost history: ") for line in stats),
+        "stats reports the time before which a ring lost records",
+    )
+    states = _get_fiber_states(dump, facts, Selection(dump, TraceParams()))
+    ready = [
+        (state.start_ns, state.end_ns) for state in states[Z] if state.name == "ready"
+    ]
+    check(
+        ready == [(1455, 1500)],
+        f"a ready state across a FIBER-off period ends where FIBER turned off ({ready})",
+    )
 
     perfetto_path = os.path.join(workdir, "synthetic.pftrace")
     with open(perfetto_path, "wb") as stream:
@@ -632,6 +792,11 @@ def check_synthetic_readers(dump: Dump, facts: Facts, workdir: str) -> None:
         bool(packets) and all(fields.get(58) == 3 for fields in packets),
         "every Perfetto packet uses CLOCK_MONOTONIC",
     )
+    with open(perfetto_path, "rb") as stream:
+        check(
+            b"outcome" in stream.read(),
+            "the end of a park slice carries the Unpark outcome",
+        )
 
     index_path = os.path.join(workdir, "synthetic.sqlite")
     build_index(dump, index_path)
@@ -648,7 +813,7 @@ def check_synthetic_readers(dump: Dump, facts: Facts, workdir: str) -> None:
         "the index keeps an open park with a NULL end and outcome",
     )
     check(
-        db.execute("SELECT count(*) FROM io_op").fetchone() == (4,),
+        db.execute("SELECT count(*) FROM io_op").fetchone() == (5,),
         "the index keeps every IO enqueue",
     )
     check(
@@ -680,6 +845,43 @@ def check_synthetic_readers(dump: Dump, facts: Facts, workdir: str) -> None:
         ).fetchone()
         == (find(dump, 0, 6).eid, 1, None),
         "the index stores the waker of a wake during the suspend callback",
+    )
+    verdicts = db.execute(
+        "SELECT verdict_eid FROM width_change WHERE change = 'grow' ORDER BY ts_ns"
+    ).fetchall()
+    check(
+        verdicts == [(find(dump, 2, 2).eid,), (None,)],
+        f"a VOTE grow links only the verdict with its own TSC ({verdicts})",
+    )
+    check(
+        db.execute(
+            "SELECT p.ring_id = e.ring_id AND p.first_slot = e.slot AND t.name = 'ThreadAttach' "
+            "FROM ring_epoch p JOIN event e ON e.eid = p.attach_eid JOIN event_type t USING(type_id)"
+        ).fetchall()
+        == [(1,)] * 6,
+        "every ring_epoch.attach_eid joins its ThreadAttach record",
+    )
+    check(
+        db.execute(
+            "SELECT name, view FROM event_type WHERE type_id = ?", (UNKNOWN_EVENT_ID,)
+        ).fetchone()
+        == (f"unknown({UNKNOWN_EVENT_ID})", None),
+        "the index keeps the id of a record missing from the schema",
+    )
+    check(
+        db.execute(
+            "SELECT count(*) FROM event_type WHERE view LIKE 'ev_scheduler_fiber_run%'"
+        ).fetchone()
+        == (2,),
+        "two providers named Scheduler get distinct views",
+    )
+    check(
+        db.execute(
+            "SELECT holder_quality, waker_quality FROM ready_wait WHERE run_id = ?",
+            (find(dump, 1, 28).eid,),
+        ).fetchone()
+        == ("unknown", "unknown"),
+        "the index stores the holder and waker quality",
     )
     for name, sql_text in db.execute("SELECT name, sql_text FROM recipe").fetchall():
         db.execute(sql_text, {"fiber": ""}).fetchall()
@@ -728,10 +930,20 @@ def check_robust_decoding(workdir: str) -> None:
     write_dump(path, rings, SYNTHETIC_SCHEMA_LINES)
     with open(path, "rb") as stream:
         data = stream.read()
+    footer_rings = list(rings)
+    footer_rings[4] = ((21, 16, 24, 300, INVALID_PROCESSOR, EXTERNAL, 5), rings[4][1])
+    footer_path = os.path.join(workdir, "footer.trace")
+    write_dump(footer_path, footer_rings, SYNTHETIC_SCHEMA_LINES)
+    with open(footer_path, "rb") as stream:
+        footer_data = stream.read()
+    home_arg = f"arg home {CPU} 0 0 16".encode()
     cases = {
         "truncated schema": data[: data.index(b"\nend\n")],
         "bad magic": b"SILKTRX\0" + data[8:],
         "truncated ring": data[:-20],
+        "negative shift": data.replace(home_arg, f"arg home {CPU} 0 -1 16".encode(), 1),
+        "negative lane": data.replace(home_arg, f"arg home {CPU} -1 0 16".encode(), 1),
+        "footer below its first slot": footer_data,
     }
     for name, content in cases.items():
         with open(path, "wb") as stream:
@@ -752,10 +964,26 @@ def check_robust_decoding(workdir: str) -> None:
     )
     app = find(dump, 1, 17)
     check(app.event.args[0].type == "uint", "but not an application's")
+    park = find(dump, 0, 12)
+    verdict = find(dump, 2, 2)
+    check(
+        park.event.args[park.event.position["width"]].type == "uint"
+        and verdict.event.args[verdict.event.position["target"]].type == "uint",
+        "nor the widths",
+    )
     facts = build_facts(dump)
     check(
-        not facts.coverage.has_gaps and facts.runs[0].quality == "ok",
-        "a dump without a mask history counts every group as on",
+        not facts.coverage.known
+        and not facts.coverage.has_gaps
+        and facts.runs[0].quality == "ok",
+        "a dump without a history has unknown coverage and counts every group as on",
+    )
+    anchored_path = os.path.join(workdir, "anchored.trace")
+    write_dump(anchored_path, rings, [], dump_anchor_ns=6000)
+    anchored = read_dump(anchored_path)
+    check(
+        find(anchored, 0, 1).ns == 2 * 1100,
+        "timestamps interpolate between the initialize and dump anchors",
     )
 
 
@@ -885,10 +1113,13 @@ def check_simulator(simulator: str, config: str, workdir: str) -> None:
         "every record has a ring owner",
     )
     check(
-        scalar("SELECT count(*) FROM event_type") == len(dump.events),
+        scalar("SELECT count(*) FROM event_type")
+        == len(dump.events) + len(dump.unknown_events),
         "event_type holds the dump's schema",
     )
-    for (view,) in db.execute("SELECT view FROM event_type").fetchall():
+    for (view,) in db.execute(
+        "SELECT view FROM event_type WHERE view IS NOT NULL"
+    ).fetchall():
         db.execute(f'SELECT * FROM "{view}" LIMIT 1').fetchall()
     check(True, "every typed event view is queryable")
     for name, sql_text in db.execute("SELECT name, sql_text FROM recipe").fetchall():

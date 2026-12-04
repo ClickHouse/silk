@@ -4,6 +4,7 @@ import os
 import re
 import sqlite3
 import sys
+import tempfile
 
 from ci.commands.process import log
 from ci.commands.trace import (
@@ -30,8 +31,10 @@ SCHEMA_VERSION = 2
 DOCS: dict[str, tuple[str, dict[str, str]]] = {
     "meta": (
         "one row per property of the dump: schema_version, tsc_frequency, origin_ns, records, mask_history "
-        "(absent: the dump has no group mask history and every group counts as always on; complete; partial: "
-        "older changes are lost and every group counts as off before the first one), capture_start_ns, "
+        "(absent: the dump has no change history, the coverage is unknown and every group counts as always "
+        "on; complete; partial: older changes are lost and the coverage before the first one is unknown), "
+        "snapshot_ns (the coverage after it is unknown), capture_start_ns, complete_from_ns (from then on no "
+        "ring has lost records), "
         "dropped_continuation (two-slot records whose second slot is not a continuation), "
         "dropped_before_capture, unknown_records, io_unmatched_completions",
         {},
@@ -66,13 +69,16 @@ DOCS: dict[str, tuple[str, dict[str, str]]] = {
         },
     ),
     "mask_change": (
-        "one row per group mask change of the dump's mask history, the first one the mask at initialize when "
-        "meta mask_history is complete",
+        "one row per entry of the dump's change history, in time order, the first one the mask at initialize "
+        "when meta mask_history is complete",
         {
             "change_id": "position in the history",
             "ts_ns": "time of the change, nanoseconds since the first record (negative before it)",
-            "groups": "the group mask from then on",
+            "kind": "groups (a group mask change), or switch (the switch of one event flipped)",
+            "groups": "the group mask from then on; NULL for a switch",
             "group_names": "names of the enabled groups",
+            "type_id": "the event of a switch; joins event_type, whose disabled column has its state at the dump",
+            "enabled": "1 when the switch turned the event on, 0 off; NULL for a group change",
         },
     ),
     "event_type": (
@@ -98,11 +104,13 @@ DOCS: dict[str, tuple[str, dict[str, str]]] = {
             "ring_id": "ring that holds the record; joins ring",
             "slot": "write index in the ring",
             "epoch_id": "the ring owner that wrote the record; joins ring_epoch",
-            "type_id": "event id of the record; joins event_type",
+            "type_id": "event id of the record; joins event_type, where an id missing from the schema has the name unknown(ID) and no view",
+            "cycles": "raw TSC value of the record; equal values in different rings have no known order",
             "ts_ns": "nanoseconds since the first record",
             "cpu": "CPU the writing thread ran on",
             "actor_run_id": "the fiber_run during which the record was written in this ring; NULL outside a "
-            "run and where FIBER was off",
+            "run, and where the run is not known: after a run was cut (a group or run event off, an owner "
+            "change), and at the start of a ring that lost older records, until the next FiberRun",
         },
     ),
     "fiber_run": (
@@ -143,14 +151,23 @@ DOCS: dict[str, tuple[str, dict[str, str]]] = {
             "fiber's own scheduler), else enqueue_actor_run_id; NULL when no fiber ran, e.g. a completion "
             "drain, a sleep expiry or an external thread",
             "waker_fiber_id": "fiber of waker_run_id",
+            "waker_quality": "ok, or unknown when the run that wrote the enqueue or the wake is not known (a run "
+            "was cut before it) or the wake events were not recorded during the suspension: then a NULL waker "
+            "does not mean no fiber",
             "wake_eid": "the FiberWakeWhileSuspending record; NULL for a direct enqueue",
             "holder_run_id": "the run executing on target_cpu when the fiber was queued there: what it waited "
             "behind; NULL when the CPU was idle or parked, or its ring does not show the time",
             "holder_fiber_id": "fiber of holder_run_id",
+            "holder_quality": "ok (holder_run_id is the run on target_cpu, or NULL for an idle CPU); unknown "
+            "when the target ring or the FIBER coverage does not show the enqueue time; ambiguous when a run "
+            "starts or ends at the same TSC value or two runs overlap",
             "enqueue_ns": "FiberEnqueue time",
             "run_ns": "FiberRun time",
             "wait_ns": "run_ns - enqueue_ns",
-            "quality": "ok, or cut when FIBER was off between the enqueue and the run: the pair is not proven",
+            "quality": "ok; cut when FIBER was not proven recorded between the enqueue and the run (a group-off "
+            "period, an event switch change, a time before the change history or after the snapshot); "
+            "ambiguous when a ring lost records after the enqueue time (meta complete_from_ns), or the enqueue "
+            "and the run have equal TSC values in different rings",
         },
     ),
     "dispatch_pass": (
@@ -184,7 +201,9 @@ DOCS: dict[str, tuple[str, dict[str, str]]] = {
             "latency_ns": "complete_ns - enqueue_ns: queue before submit + kernel + wait for the drain",
             "enqueue_run_id": "run that issued the IO",
             "quality": "ok; right_open when the dump has no completion; ambiguous when a later IoEnqueue "
-            "reused the future and processor first; cut when IO was off between the enqueue and the completion",
+            "reused the future and processor first, a ring lost records after the enqueue time (meta "
+            "complete_from_ns), or the enqueue and the completion have equal TSC values in different rings; cut "
+            "when IO was not proven recorded between them",
         },
     ),
     "park_interval": (
@@ -203,7 +222,8 @@ DOCS: dict[str, tuple[str, dict[str, str]]] = {
         },
     ),
     "width_change": (
-        "view: one row per Grow or Shrink, with the window verdict that voted a VOTE grow",
+        "view: one row per Grow or Shrink, with the window verdict that voted a VOTE grow; a view of records, "
+        "so it has no quality",
         {
             "ts_ns": "time of the change",
             "change": "grow or shrink",
@@ -211,7 +231,9 @@ DOCS: dict[str, tuple[str, dict[str, str]]] = {
             "to_width": "width after",
             "processor": "producer of a grow, the shrinking processor of a shrink",
             "door": "VOTE, BACKLOG or STANDBY for a grow",
-            "verdict_eid": "the last GROW WindowVerdict before a VOTE grow in the same ring",
+            "verdict_eid": "for a VOTE grow, the GROW WindowVerdict of the same ring and epoch with the same raw "
+            "cycles and target from_width + 1 (the scheduler writes both with one TSC value); NULL when there is "
+            "not exactly one, or WindowVerdict was not recorded then",
         },
     ),
     "doc": ("one row per derived table and column: grain and meaning", {}),
@@ -328,8 +350,16 @@ def _signed(value: int) -> int:
     return value - (1 << 64) if value >= 1 << 63 else value
 
 
-def _view_name(event: Event) -> str:
-    return f"ev_{_snake(event.provider)}_{_snake(event.name)}"
+def _get_view_names(events: dict[int, Event]) -> dict[int, str]:
+    """The typed view name of each event, ev_<provider>_<event>; a name that two providers of the same name
+    would share gets the event id as suffix."""
+    names: dict[int, str] = {}
+    for event in sorted(events.values(), key=lambda item: item.id):
+        name = f"ev_{_snake(event.provider)}_{_snake(event.name)}"
+        if name in names.values():
+            name += f"_{event.id}"
+        names[event.id] = name
+    return names
 
 
 def _get_fiber_label_sql(column: str) -> str:
@@ -340,9 +370,12 @@ def _get_fiber_label_sql(column: str) -> str:
     )
 
 
-def _create_event_tables(db: sqlite3.Connection, events: dict[int, Event]) -> None:
+def _create_event_tables(
+    db: sqlite3.Connection, events: dict[int, Event], view_names: dict[int, str]
+) -> None:
     for event in events.values():
-        table = "p_" + _view_name(event)[3:]
+        view = view_names[event.id]
+        table = "p_" + view[3:]
         columns = "".join(
             f', "{arg.name}" {"TEXT" if arg.type == "text" else "INTEGER"}'
             for arg in event.args
@@ -382,7 +415,7 @@ def _create_event_tables(db: sqlite3.Connection, events: dict[int, Event]) -> No
             )
         select_list = "".join(", " + select for select in selects)
         db.execute(
-            f'CREATE VIEW "{_view_name(event)}" AS SELECT e.eid, e.ring_id, e.slot, e.epoch_id, e.ts_ns, e.cpu, '
+            f'CREATE VIEW "{view}" AS SELECT e.eid, e.ring_id, e.slot, e.epoch_id, e.cycles, e.ts_ns, e.cpu, '
             f'e.actor_run_id{select_list} FROM "{table}" p JOIN event e USING(eid)'
         )
 
@@ -396,9 +429,10 @@ TABLES = """
                       owner_start_slot INTEGER, dropped_continuation INTEGER, dropped_before_capture INTEGER);
     CREATE TABLE ring_epoch(epoch_id INTEGER PRIMARY KEY, ring_id INTEGER, first_slot INTEGER, kind TEXT,
                             thread_id INTEGER, processor INTEGER, attach_eid INTEGER, quality TEXT);
-    CREATE TABLE mask_change(change_id INTEGER PRIMARY KEY, ts_ns INTEGER, groups INTEGER, group_names TEXT);
+    CREATE TABLE mask_change(change_id INTEGER PRIMARY KEY, ts_ns INTEGER, kind TEXT, groups INTEGER,
+                             group_names TEXT, type_id INTEGER, enabled INTEGER);
     CREATE TABLE event_type(type_id INTEGER PRIMARY KEY, provider TEXT, name TEXT, grp TEXT, slots INTEGER,
-                            view TEXT);
+                            view TEXT, disabled INTEGER);
     CREATE TABLE arg_def(type_id INTEGER, pos INTEGER, name TEXT, type TEXT, bits INTEGER,
                          PRIMARY KEY(type_id, pos));
     CREATE TABLE enum_label(type_id INTEGER, pos INTEGER, code INTEGER, label TEXT,
@@ -406,15 +440,15 @@ TABLES = """
     CREATE TABLE fiber(fiber_id INTEGER PRIMARY KEY, label TEXT UNIQUE, name TEXT, entry INTEGER,
                        entry_name TEXT, cpu INTEGER, counter INTEGER, category INTEGER);
     CREATE TABLE event(eid INTEGER PRIMARY KEY, ring_id INTEGER, slot INTEGER, epoch_id INTEGER, type_id INTEGER,
-                       ts_ns INTEGER, cpu INTEGER, actor_run_id INTEGER);
+                       cycles INTEGER, ts_ns INTEGER, cpu INTEGER, actor_run_id INTEGER);
     CREATE TABLE fiber_run(run_id INTEGER PRIMARY KEY, fiber_id INTEGER, ring_id INTEGER, epoch_id INTEGER,
                            exec_cpu INTEGER, source TEXT, victim_cpu INTEGER, pass_id INTEGER, start_ns INTEGER,
                            end_ns INTEGER, last_ns INTEGER, end_kind TEXT, callback INTEGER, callback_name TEXT,
                            result INTEGER, quality TEXT);
     CREATE TABLE ready_wait(run_id INTEGER PRIMARY KEY, fiber_id INTEGER, enqueue_eid INTEGER,
                             enqueue_kind TEXT, target_cpu INTEGER, enqueue_actor_run_id INTEGER,
-                            waker_run_id INTEGER, waker_fiber_id INTEGER, wake_eid INTEGER,
-                            holder_run_id INTEGER, holder_fiber_id INTEGER,
+                            waker_run_id INTEGER, waker_fiber_id INTEGER, waker_quality TEXT, wake_eid INTEGER,
+                            holder_run_id INTEGER, holder_fiber_id INTEGER, holder_quality TEXT,
                             enqueue_ns INTEGER, run_ns INTEGER, wait_ns INTEGER, quality TEXT);
     CREATE TABLE dispatch_pass(pass_id INTEGER PRIMARY KEY, ring_id INTEGER, exec_cpu INTEGER,
                                dispatched INTEGER, members INTEGER, distinct_fibers INTEGER,
@@ -453,10 +487,14 @@ def _get_fiber_id(run: Run | None) -> int | None:
     return _signed(run.fiber) if run is not None else None
 
 
+def _get_offset_ns(dump: Dump, cycles: int, origin: int) -> str:
+    return str(dump.to_ns(cycles) - origin) if cycles else ""
+
+
 def _write_meta(db: sqlite3.Connection, dump: Dump, facts: Facts, origin: int) -> None:
-    if not dump.mask_history:
+    if not dump.history_entries:
         mask_history = "absent"
-    elif len(dump.mask_history) >= MASK_HISTORY_SIZE:
+    elif dump.history_entries >= MASK_HISTORY_SIZE:
         mask_history = "partial"
     else:
         mask_history = "complete"
@@ -468,14 +506,9 @@ def _write_meta(db: sqlite3.Connection, dump: Dump, facts: Facts, origin: int) -
             ("origin_ns", str(origin)),
             ("records", str(len(dump.records))),
             ("mask_history", mask_history),
-            (
-                "capture_start_ns",
-                (
-                    str(dump.to_ns(dump.capture_cycles) - origin)
-                    if dump.capture_cycles
-                    else ""
-                ),
-            ),
+            ("snapshot_ns", _get_offset_ns(dump, dump.snapshot_cycles, origin)),
+            ("capture_start_ns", _get_offset_ns(dump, dump.capture_cycles, origin)),
+            ("complete_from_ns", _get_offset_ns(dump, facts.complete_from, origin)),
             ("dropped_continuation", str(dump.count_dropped_continuation())),
             ("dropped_before_capture", str(dump.count_dropped_before_capture())),
             ("unknown_records", str(dump.unknown_records)),
@@ -483,18 +516,35 @@ def _write_meta(db: sqlite3.Connection, dump: Dump, facts: Facts, origin: int) -
         ],
     )
     group_names = {bit: name for bit, (_, name) in dump.groups.items()}
+    changes: list[tuple[int, str, int | None, int | None, int | None]] = [
+        (cycles, "groups", mask, None, None) for cycles, mask in dump.mask_history
+    ]
+    changes += [
+        (cycles, "switch", None, event_id, int(enabled))
+        for cycles, event_id, enabled in dump.event_switches
+    ]
+    changes.sort(key=lambda change: change[0])
     db.executemany(
-        "INSERT INTO mask_change VALUES (?, ?, ?, ?)",
+        "INSERT INTO mask_change VALUES (?, ?, ?, ?, ?, ?, ?)",
         [
             (
                 change_id,
                 dump.to_ns(cycles) - origin,
-                _signed(mask),
-                ",".join(
-                    name for bit, name in sorted(group_names.items()) if mask >> bit & 1
+                kind,
+                _signed(mask) if mask is not None else None,
+                (
+                    ",".join(
+                        name
+                        for bit, name in sorted(group_names.items())
+                        if mask >> bit & 1
+                    )
+                    if mask is not None
+                    else None
                 ),
+                event_id,
+                enabled,
             )
-            for change_id, (cycles, mask) in enumerate(dump.mask_history)
+            for change_id, (cycles, kind, mask, event_id, enabled) in enumerate(changes)
         ],
     )
 
@@ -537,17 +587,20 @@ def _write_rings(db: sqlite3.Connection, dump: Dump) -> None:
     )
 
 
-def _write_schema(db: sqlite3.Connection, dump: Dump) -> None:
+def _write_schema(
+    db: sqlite3.Connection, dump: Dump, view_names: dict[int, str]
+) -> None:
     for event in dump.events.values():
         db.execute(
-            "INSERT INTO event_type VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT INTO event_type VALUES (?, ?, ?, ?, ?, ?, ?)",
             (
                 event.id,
                 event.provider,
                 event.name,
                 event.group,
                 event.slots,
-                _view_name(event),
+                view_names[event.id],
+                int(event.id in dump.disabled_events),
             ),
         )
         for pos, arg in enumerate(event.args):
@@ -560,7 +613,11 @@ def _write_schema(db: sqlite3.Connection, dump: Dump) -> None:
                     "INSERT INTO enum_label VALUES (?, ?, ?, ?)",
                     (event.id, pos, code, label),
                 )
-    _create_event_tables(db, dump.events)
+    db.executemany(
+        "INSERT INTO event_type VALUES (?, '', ?, '', 1, NULL, NULL)",
+        [(event.id, event.name) for event in dump.unknown_events.values()],
+    )
+    _create_event_tables(db, dump.events, view_names)
 
 
 def _write_events(
@@ -568,7 +625,10 @@ def _write_events(
 ) -> None:
     event_rows: list[tuple[object, ...]] = []
     payloads: dict[str, list[tuple[object, ...]]] = {}
-    tables = {event.id: "p_" + _view_name(event)[3:] for event in dump.events.values()}
+    tables = {
+        event_id: "p_" + view[3:]
+        for event_id, view in _get_view_names(dump.events).items()
+    }
     fibers: set[int] = set()
     entries: dict[int, int] = {}
     actor = facts.actor
@@ -581,12 +641,13 @@ def _write_events(
                 record.slot,
                 record.epoch,
                 record.event.id,
+                _signed(record.cycles),
                 record.ns - origin,
                 record.cpu,
                 run.record.eid if run is not None else None,
             )
         )
-        if record.event.id < 0:
+        if record.event.id not in tables:
             continue
         values: list[object] = [record.eid]
         for arg, value in zip(record.event.args, record.values):
@@ -597,9 +658,9 @@ def _write_events(
                 fibers.add(value)
             values.append(_signed(value))
         payloads.setdefault(tables[record.event.id], []).append(tuple(values))
-        if record.event.role == "FiberCreate":
+        if record.event.role == "FiberCreate" and "entry" in record.event.position:
             entries.setdefault(record.get("fiber"), record.get("entry"))
-    db.executemany(f"INSERT INTO event VALUES ({', '.join('?' * 8)})", event_rows)
+    db.executemany(f"INSERT INTO event VALUES ({', '.join('?' * 9)})", event_rows)
     for table, rows in payloads.items():
         marks = ", ".join("?" * len(rows[0]))
         db.executemany(f'INSERT INTO "{table}" VALUES ({marks})', rows)
@@ -654,7 +715,7 @@ def _write_facts(db: sqlite3.Connection, facts: Facts, origin: int) -> None:
     db.executemany(f"INSERT INTO fiber_run VALUES ({', '.join('?' * 16)})", run_rows)
 
     db.executemany(
-        f"INSERT INTO ready_wait VALUES ({', '.join('?' * 15)})",
+        f"INSERT INTO ready_wait VALUES ({', '.join('?' * 17)})",
         [
             (
                 wait.run.record.eid,
@@ -665,9 +726,11 @@ def _write_facts(db: sqlite3.Connection, facts: Facts, origin: int) -> None:
                 _get_run_id(wait.actor),
                 _get_run_id(wait.waker),
                 _get_fiber_id(wait.waker),
+                wait.waker_quality,
                 wait.wake.eid if wait.wake is not None else None,
                 _get_run_id(wait.holder),
                 _get_fiber_id(wait.holder),
+                wait.holder_quality,
                 wait.enqueue.ns - origin,
                 wait.run.record.ns - origin,
                 wait.run.record.ns - wait.enqueue.ns,
@@ -733,29 +796,71 @@ def _write_facts(db: sqlite3.Connection, facts: Facts, origin: int) -> None:
     )
 
 
+def _get_verdict_links(dump: Dump, facts: Facts) -> list[tuple[int, int]]:
+    """(Grow eid, WindowVerdict eid) of each VOTE grow whose verdict is proven: the one GROW verdict of the
+    same ring and epoch with the same raw cycles and target from + 1, while WindowVerdict was recorded.
+    """
+    verdicts: dict[tuple[int, int, int], list[Record]] = {}
+    grows: list[Record] = []
+    for record in dump.records:
+        role = record.event.role
+        if role == "WindowVerdict":
+            key = (record.buffer, record.epoch, record.cycles)
+            verdicts.setdefault(key, []).append(record)
+        elif role == "Grow" and format_enum(record, "door") == "VOTE":
+            grows.append(record)
+    links: list[tuple[int, int]] = []
+    for grow in grows:
+        if facts.coverage.has_gap("verdict", grow.cycles, grow.cycles):
+            continue
+        matches = [
+            verdict
+            for verdict in verdicts.get((grow.buffer, grow.epoch, grow.cycles), [])
+            if format_enum(verdict, "action") == "GROW"
+            and "target" in verdict.event.position
+            and verdict.get("target") == grow.get("from") + 1
+        ]
+        if len(matches) == 1:
+            links.append((grow.eid, matches[0].eid))
+    return links
+
+
+def _write_width_change(db: sqlite3.Connection, dump: Dump, facts: Facts) -> None:
+    roles = {
+        dump.events[event_id].role: view
+        for event_id, view in _get_view_names(dump.events).items()
+        if dump.events[event_id].role
+    }
+    if not {"Grow", "Shrink"} <= roles.keys():
+        return
+    db.executescript(
+        "CREATE TABLE verdict_link(change_eid INTEGER PRIMARY KEY, verdict_eid INTEGER);"
+    )
+    db.executemany(
+        "INSERT INTO verdict_link VALUES (?, ?)", _get_verdict_links(dump, facts)
+    )
+    db.execute(
+        f"""CREATE VIEW width_change AS
+        SELECT g.eid AS change_eid, g.ts_ns, 'grow' AS change, g."from" AS from_width, g."from" + 1 AS to_width,
+               g.producer AS processor, g.door,
+               (SELECT l.verdict_eid FROM verdict_link l WHERE l.change_eid = g.eid) AS verdict_eid
+        FROM "{roles["Grow"]}" g
+        UNION ALL
+        SELECT s.eid, s.ts_ns, 'shrink', s."from", s."to", s.processor, NULL, NULL FROM "{roles["Shrink"]}" s"""
+    )
+
+
 def _write_index(db: sqlite3.Connection, dump: Dump) -> None:
     db.executescript(TABLES)
     facts = build_facts(dump)
     origin = dump.records[0].ns if dump.records else 0
     _write_meta(db, dump, facts, origin)
     _write_rings(db, dump)
-    _write_schema(db, dump)
+    _write_schema(db, dump, _get_view_names(dump.events))
     _write_events(db, dump, facts, origin)
     _write_facts(db, facts, origin)
 
-    roles = {event.role for event in dump.events.values()}
-    if {"WindowVerdict", "Grow", "Shrink"} <= roles:
-        db.execute(
-            """CREATE VIEW width_change AS
-            SELECT g.eid AS change_eid, g.ts_ns, 'grow' AS change, g."from" AS from_width, g."from" + 1 AS to_width,
-                   g.producer AS processor, g.door,
-                   CASE WHEN g.door = 'VOTE' THEN (SELECT v.eid FROM ev_scheduler_window_verdict v
-                        WHERE v.ring_id = g.ring_id AND v.slot < g.slot AND v.action = 'GROW'
-                        ORDER BY v.slot DESC LIMIT 1) END AS verdict_eid
-            FROM ev_scheduler_grow g
-            UNION ALL
-            SELECT s.eid, s.ts_ns, 'shrink', s."from", s."to", s.processor, NULL, NULL FROM ev_scheduler_shrink s"""
-        )
+    _write_width_change(db, dump, facts)
 
     for table, (grain, columns) in DOCS.items():
         db.execute("INSERT INTO doc VALUES (?, '', ?)", (table, grain))
@@ -770,9 +875,10 @@ def build_index(dump: Dump, path: str) -> None:
     """Write the SQLite index of dump to path. It is built in a temporary file next to path, which replaces
     path only when the index is complete."""
     directory = os.path.dirname(os.path.abspath(path))
-    temporary = os.path.join(directory, f".{os.path.basename(path)}.{os.getpid()}.tmp")
-    if os.path.exists(temporary):
-        os.remove(temporary)
+    descriptor, temporary = tempfile.mkstemp(
+        prefix=f".{os.path.basename(path)}.", suffix=".tmp", dir=directory
+    )
+    os.close(descriptor)
     try:
         db = sqlite3.connect(temporary)
         try:

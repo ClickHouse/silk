@@ -22,32 +22,66 @@ THREAD_KINDS = ["none", "scheduler", "worker", "external"]
 # Schema argument type ids in order; a cpu argument is a processor number, INVALID_PROCESSOR meaning none.
 ARG_TYPES = ["uint", "int", "bool", "enum", "pointer", "fiber", "text", "cpu"]
 INVALID_PROCESSOR = 1 << 10
-# Entries of the tracer's mask history: a dump with this many mask lines may have lost older changes.
+# Entries of the tracer's change history (mask and events lines): a dump with this many may have lost older
+# changes.
 MASK_HISTORY_SIZE = 64
-# Silk's own providers: in a dump without the cpu type, their 16-bit unsigned arguments are processor numbers.
-SILK_PROVIDERS = ("Scheduler", "Trace")
+# The 16-bit unsigned Scheduler arguments that are processor numbers in a dump without the cpu type.
+LEGACY_PROCESSOR_ARGS = (
+    "home",
+    "target",
+    "queue",
+    "victim",
+    "processor",
+    "neighbor",
+    "producer",
+)
 
-# The arguments the readers use, by provider and event. An event gets its role, the name the readers
-# dispatch on, only when it comes from that provider and has these arguments.
-ROLE_ARGS: dict[tuple[str, str], tuple[str, ...]] = {
-    ("Trace", "ThreadAttach"): ("threadId", "processor", "kind"),
-    ("Scheduler", "FiberCreate"): ("fiber", "entry"),
-    ("Scheduler", "FiberName"): ("fiber",),
-    ("Scheduler", "FiberEnqueue"): ("fiber", "target", "kind"),
-    ("Scheduler", "FiberWakeWhileSuspending"): ("fiber",),
-    ("Scheduler", "FiberRun"): ("fiber",),
-    ("Scheduler", "FiberSwitchOut"): ("fiber", "callback"),
-    ("Scheduler", "FiberSuspendCancel"): ("fiber",),
-    ("Scheduler", "FiberSteal"): ("fiber", "victim"),
-    ("Scheduler", "FiberStop"): ("fiber", "result"),
-    ("Scheduler", "IoEnqueue"): ("future", "processor", "opcode", "fd"),
-    ("Scheduler", "IoComplete"): ("future", "processor", "result"),
-    ("Scheduler", "Park"): ("waitNs", "kind"),
-    ("Scheduler", "Unpark"): ("outcome",),
-    ("Scheduler", "DispatchPass"): ("dispatched",),
-    ("Scheduler", "WindowVerdict"): ("width", "action"),
-    ("Scheduler", "Grow"): ("from", "producer", "door"),
-    ("Scheduler", "Shrink"): ("from", "to", "processor"),
+# The arguments the readers use and their types, by provider and event. An event gets its role, the name
+# the readers dispatch on, only when it comes from that provider and has these arguments with these types.
+ROLE_ARGS: dict[tuple[str, str], dict[str, tuple[str, ...]]] = {
+    ("Trace", "ThreadAttach"): {
+        "threadId": ("int",),
+        "processor": ("cpu", "uint"),
+        "kind": ("enum",),
+    },
+    ("Scheduler", "FiberCreate"): {"fiber": ("fiber",)},
+    ("Scheduler", "FiberName"): {"fiber": ("fiber",)},
+    ("Scheduler", "FiberEnqueue"): {
+        "fiber": ("fiber",),
+        "target": ("cpu",),
+        "kind": ("enum",),
+    },
+    ("Scheduler", "FiberWakeWhileSuspending"): {"fiber": ("fiber",)},
+    ("Scheduler", "FiberRun"): {"fiber": ("fiber",)},
+    ("Scheduler", "FiberSwitchOut"): {"fiber": ("fiber",), "callback": ("pointer",)},
+    ("Scheduler", "FiberSuspendCancel"): {"fiber": ("fiber",)},
+    ("Scheduler", "FiberSteal"): {"fiber": ("fiber",), "victim": ("cpu",)},
+    ("Scheduler", "FiberStop"): {"fiber": ("fiber",), "result": ("int",)},
+    ("Scheduler", "IoEnqueue"): {
+        "future": ("pointer",),
+        "processor": ("cpu",),
+        "opcode": ("uint",),
+        "fd": ("int",),
+    },
+    ("Scheduler", "IoComplete"): {
+        "future": ("pointer",),
+        "processor": ("cpu",),
+        "result": ("int",),
+    },
+    ("Scheduler", "Park"): {"waitNs": ("uint",), "kind": ("enum",)},
+    ("Scheduler", "Unpark"): {"outcome": ("enum",)},
+    ("Scheduler", "DispatchPass"): {"dispatched": ("uint",)},
+    ("Scheduler", "WindowVerdict"): {
+        "width": ("uint",),
+        "action": ("enum",),
+        "target": ("cpu", "uint"),
+    },
+    ("Scheduler", "Grow"): {"from": ("uint",), "producer": ("cpu",), "door": ("enum",)},
+    ("Scheduler", "Shrink"): {
+        "from": ("uint",),
+        "to": ("uint",),
+        "processor": ("cpu",),
+    },
 }
 
 
@@ -155,13 +189,28 @@ class Dump:
     anchor_cycles: int = 0
     anchor_ns: int = 0
     end_cycles: int = 0
+    dump_anchor_cycles: int = 0
+    dump_anchor_ns: int = 0
     groups: dict[int, tuple[str, str]] = field(default_factory=dict)
     mask_history: list[tuple[int, int]] = field(default_factory=list)
+    event_switches: list[tuple[int, int, bool]] = field(default_factory=list)
+    disabled_events: set[int] = field(default_factory=set)
+    history_entries: int = 0
+    snapshot_cycles: int = 0
     capture_cycles: int = 0
+    unknown_events: dict[int, Event] = field(default_factory=dict)
     unknown_records: int = 0
 
     def to_ns(self, cycles: int) -> int:
-        """CLOCK_MONOTONIC nanoseconds of a TSC value."""
+        """CLOCK_MONOTONIC nanoseconds of a TSC value: interpolated between the initialize and dump anchors
+        when the dump has both, else from the initialize anchor and the TSC frequency.
+        """
+        cycles_span = self.dump_anchor_cycles - self.anchor_cycles
+        ns_span = self.dump_anchor_ns - self.anchor_ns
+        if cycles_span > 0 and ns_span > 0:
+            return (
+                self.anchor_ns + (cycles - self.anchor_cycles) * ns_span // cycles_span
+            )
         return (
             self.anchor_ns
             + (cycles - self.anchor_cycles) * 1_000_000_000 // self.frequency
@@ -189,15 +238,23 @@ def _read_exactly(stream: BinaryIO, size: int) -> bytes:
 
 def _parse_arg(words: list[str]) -> Arg:
     type_id, lane, shift, bits = (int(word) for word in words[2:6])
+    if type_id < 0:
+        raise ValueError(f"argument {words[1]} has a negative type")
     arg_type = ARG_TYPES[type_id] if type_id < len(ARG_TYPES) else f"type{type_id}"
-    if lane > 5 or not 0 < bits <= 64 or shift + bits > (32 if lane == 0 else 64):
+    lane_bits = 32 if lane == 0 else 64
+    if (
+        not 0 <= lane <= 5
+        or shift < 0
+        or not 0 < bits <= 64
+        or shift + bits > lane_bits
+    ):
         raise ValueError(f"argument {words[1]} does not fit its lane")
     enum_names = words[6].split(",") if len(words) > 6 else []
     return Arg(words[1], arg_type, lane, shift, bits, enum_names)
 
 
 def _parse_schema(lines: list[str], dump: Dump) -> dict[int, Event]:
-    """Decode the schema lines into events; mask and capture lines go to dump."""
+    """Decode the schema lines into events; disabled, mask, switch, snapshot and capture lines go to dump."""
     events: dict[int, Event] = {}
     provider = ""
     event: Event | None = None
@@ -220,6 +277,16 @@ def _parse_schema(lines: list[str], dump: Dump) -> dict[int, Event]:
                 event.args.append(_parse_arg(words))
             elif words[0] == "mask":
                 dump.mask_history.append((int(words[1]), int(words[2])))
+                dump.history_entries += 1
+            elif words[0] == "switch":
+                dump.event_switches.append(
+                    (int(words[1]), int(words[2]), words[3] != "0")
+                )
+                dump.history_entries += 1
+            elif words[0] == "disabled":
+                dump.disabled_events.add(int(words[1]))
+            elif words[0] == "snapshot":
+                dump.snapshot_cycles = int(words[1])
             elif words[0] == "capture":
                 dump.capture_cycles = int(words[1])
         except (IndexError, ValueError) as error:
@@ -232,14 +299,22 @@ def _parse_schema(lines: list[str], dump: Dump) -> dict[int, Event]:
         group_bit = int(event.group)
         event.group = dump.groups.get(group_bit, ("", event.group))[1]
         event.position = {arg.name: index for index, arg in enumerate(event.args)}
+        if not has_cpu_type and event.provider == "Scheduler":
+            for arg in event.args:
+                # WindowVerdict.target is a width.
+                if (
+                    arg.type == "uint"
+                    and arg.bits == 16
+                    and arg.name in LEGACY_PROCESSOR_ARGS
+                    and event.name != "WindowVerdict"
+                ):
+                    arg.type = "cpu"
         required = ROLE_ARGS.get((event.provider, event.name))
-        if required is not None and all(name in event.position for name in required):
+        if required is not None and all(
+            name in event.position and event.args[event.position[name]].type in types
+            for name, types in required.items()
+        ):
             event.role = event.name
-        if has_cpu_type or event.provider not in SILK_PROVIDERS:
-            continue
-        for arg in event.args:
-            if arg.type == "uint" and arg.bits == 16:
-                arg.type = "cpu"
     return events
 
 
@@ -262,12 +337,23 @@ def _read_schema_lines(stream: BinaryIO, path: str) -> list[str]:
     raise ValueError(f"{path}: the schema has no end line (truncated dump)")
 
 
+def _get_unknown_event(dump: Dump, event_id: int) -> Event:
+    """A one-slot event without arguments for an id missing from the schema; it keeps the id."""
+    event = dump.unknown_events.get(event_id)
+    if event is None:
+        event = Event(event_id, f"unknown({event_id})", "", "", 1, [])
+        dump.unknown_events[event_id] = event
+    return event
+
+
 def _decode_ring(
-    dump: Dump, buffer: Buffer, unpacked: list[tuple[int, ...]], unknown: Event
-) -> list[Record]:
-    """The records of one ring from its valid slots; drops a two-slot record whose second slot is not a
-    continuation, and the records before the capture start."""
+    dump: Dump, buffer: Buffer, unpacked: list[tuple[int, ...]]
+) -> tuple[list[Record], list[Record]]:
+    """The records of one ring from its valid slots, and the ThreadAttach records before the capture start,
+    which still tell the owner. Drops a two-slot record whose second slot is not a continuation, and the
+    records before the capture start."""
     records: list[Record] = []
+    attaches: list[Record] = []
     events = dump.events
     capture = dump.capture_cycles
     slot = buffer.valid_from - buffer.first_slot
@@ -280,7 +366,7 @@ def _decode_ring(
         event = events.get(event_id)
         if event is None:
             dump.unknown_records += 1
-            event = unknown
+            event = _get_unknown_event(dump, event_id)
         lanes: tuple[int, ...] = (word1 >> 32, word2, word3, 0, 0, 0)
         if event.slots == 2:
             if (
@@ -292,51 +378,64 @@ def _decode_ring(
                 continue
             next_word0, _, next_word2, next_word3 = unpacked[slot + 1]
             lanes = (word1 >> 32, word2, word3, next_word0, next_word2, next_word3)
-        if cycles < capture:
-            buffer.dropped_before_capture += 1
-            slot += event.slots
-            continue
-        records.append(
-            Record(
-                dump.to_ns(cycles),
-                cycles,
-                (word1 >> 16) & 0xFFFF,
-                buffer.index,
-                buffer.first_slot + slot,
-                event,
-                [_decode_value(lanes, arg) for arg in event.args],
-            )
+        record = Record(
+            dump.to_ns(cycles),
+            cycles,
+            (word1 >> 16) & 0xFFFF,
+            buffer.index,
+            buffer.first_slot + slot,
+            event,
+            [_decode_value(lanes, arg) for arg in event.args],
         )
         slot += event.slots
-    return records
+        if cycles >= capture:
+            records.append(record)
+            continue
+        buffer.dropped_before_capture += 1
+        if event.role == "ThreadAttach":
+            attaches.append(record)
+    return records, attaches
 
 
-def _resolve_owners(dump: Dump) -> None:
-    """Split each ring into RingEpoch by its ThreadAttach records and give each record its epoch. Records
-    before the first attach belong to the header's owner only when it attached before the first valid slot.
-    """
-    for buffer, records in zip(dump.buffers, dump.rings):
+def _add_attach_epoch(dump: Dump, attach: Record, attach_eid: int | None) -> RingEpoch:
+    kind_arg = attach.event.args[attach.event.position["kind"]]
+    kind = attach.get("kind")
+    processor = attach.get("processor")
+    epoch = RingEpoch(
+        len(dump.epochs),
+        attach.buffer,
+        attach.slot,
+        (
+            kind_arg.enum_names[kind].lower()
+            if kind < len(kind_arg.enum_names)
+            else "none"
+        ),
+        attach.get("threadId"),
+        None if processor == INVALID_PROCESSOR else processor,
+        "ok",
+        attach_eid,
+    )
+    dump.epochs.append(epoch)
+    return epoch
+
+
+def _resolve_owners(dump: Dump, pre_capture_attaches: list[list[Record]]) -> None:
+    """Split each ring into RingEpoch by its ThreadAttach records, those before the capture start included,
+    and give each record its epoch. Records before the first attach belong to the header's owner only when
+    it attached before the first valid slot."""
+    for buffer, records, attaches in zip(
+        dump.buffers, dump.rings, pre_capture_attaches
+    ):
         epoch: RingEpoch | None = None
+        next_attach = 0
         for record in records:
+            while (
+                next_attach < len(attaches) and attaches[next_attach].slot < record.slot
+            ):
+                epoch = _add_attach_epoch(dump, attaches[next_attach], None)
+                next_attach += 1
             if record.event.role == "ThreadAttach":
-                kind_arg = record.event.args[record.event.position["kind"]]
-                kind = record.get("kind")
-                processor = record.get("processor")
-                epoch = RingEpoch(
-                    len(dump.epochs),
-                    buffer.index,
-                    record.slot,
-                    (
-                        kind_arg.enum_names[kind].lower()
-                        if kind < len(kind_arg.enum_names)
-                        else "none"
-                    ),
-                    record.get("threadId"),
-                    None if processor == INVALID_PROCESSOR else processor,
-                    "ok",
-                    record.eid,
-                )
-                dump.epochs.append(epoch)
+                epoch = _add_attach_epoch(dump, record, record.eid)
             elif epoch is None:
                 header_owner = (
                     buffer.owner_start <= buffer.valid_from and buffer.kind != "none"
@@ -374,6 +473,8 @@ def read_dump(path: str) -> Dump:
             frequency=frequency,
             anchor_cycles=header[4],
             anchor_ns=header[5],
+            dump_anchor_cycles=header[7],
+            dump_anchor_ns=header[8],
             anchor_address=header[10],
         )
         dump.events = _parse_schema(_read_schema_lines(stream, path), dump)
@@ -381,7 +482,7 @@ def read_dump(path: str) -> Dump:
         ring_bytes = BUFFER_HEADER.size + 8
         if buffer_count * ring_bytes > file_size - stream.tell():
             raise ValueError(f"{path}: {buffer_count} rings do not fit the file")
-        unknown = Event(-1, "Unknown", "", "", 1, [])
+        pre_capture_attaches: list[list[Record]] = []
         for index in range(buffer_count):
             first, slots, capacity, owner_start, thread_id, processor, kind, _ = (
                 BUFFER_HEADER.unpack(_read_exactly(stream, BUFFER_HEADER.size))
@@ -399,6 +500,10 @@ def read_dump(path: str) -> Dump:
                 struct.iter_unpack("<QQQQ", _read_exactly(stream, slots * SLOT))
             )
             (valid_from,) = struct.unpack("<Q", _read_exactly(stream, 8))
+            if valid_from < first:
+                raise ValueError(
+                    f"{path}: ring {index} is valid from {valid_from}, before its first slot {first}"
+                )
             buffer = Buffer(
                 index,
                 THREAD_KINDS[kind],
@@ -407,18 +512,20 @@ def read_dump(path: str) -> Dump:
                 capacity,
                 slots,
                 first,
-                min(max(valid_from, first), first + slots),
+                min(valid_from, first + slots),
                 owner_start,
             )
             dump.buffers.append(buffer)
-            dump.rings.append(_decode_ring(dump, buffer, unpacked, unknown))
+            records, attaches = _decode_ring(dump, buffer, unpacked)
+            dump.rings.append(records)
+            pre_capture_attaches.append(attaches)
 
-    _resolve_owners(dump)
     # Stable sort: records with equal cycles keep ring order, then slot order.
     dump.records = [record for ring in dump.rings for record in ring]
     dump.records.sort(key=attrgetter("cycles"))
     for eid, record in enumerate(dump.records):
         record.eid = eid
+    _resolve_owners(dump, pre_capture_attaches)
     last_cycles = dump.records[-1].cycles if dump.records else 0
     dump_cycles = header[7]
     dump.end_cycles = max(last_cycles, dump_cycles)
@@ -467,7 +574,11 @@ def load_fiber_names(dump: Dump) -> None:
     FIBER_NAMES.clear()
     for record in dump.records:
         role = record.event.role
-        if role == "FiberCreate" and record.get("fiber") not in FIBER_NAMES:
+        if (
+            role == "FiberCreate"
+            and "entry" in record.event.position
+            and record.get("fiber") not in FIBER_NAMES
+        ):
             entry = POINTER_NAMES.get(record.get("entry"), "").split("(")[0]
             if entry:
                 FIBER_NAMES[record.get("fiber")] = "::".join(entry.split("::")[-2:])
@@ -653,19 +764,6 @@ def _histogram(counts: dict[int, int], label: str) -> list[str]:
     return lines
 
 
-def _count_migrations(runs: "list[Run]") -> int:
-    """CPU changes between consecutive scheduler runs of the same fiber."""
-    last_cpu: dict[int, int | None] = {}
-    migrations = 0
-    for run in runs:
-        if run.epoch.kind != "scheduler":
-            continue
-        if run.fiber in last_cpu and last_cpu[run.fiber] != run.epoch.processor:
-            migrations += 1
-        last_cpu[run.fiber] = run.epoch.processor
-    return migrations
-
-
 def compute_stats(dump: Dump, facts: "Facts", selection: "Selection") -> list[str]:
     """The standard analyses of a trace, as report lines; facts come from the whole dump, then the filters
     of selection apply to them and to the records."""
@@ -684,9 +782,21 @@ def compute_stats(dump: Dump, facts: "Facts", selection: "Selection") -> list[st
             f"dropped: {dropped:,} two-slot records with a bad second slot, {before_capture:,} records before "
             f"the capture start, {dump.unknown_records:,} records of unknown event ids"
         )
-    if facts.coverage.has_gaps:
+    coverage = facts.coverage
+    if not coverage.known:
         lines.append(
-            "group mask changes: facts across a period with their group off are marked cut and not counted"
+            "coverage unknown: the dump has no group mask history, so the facts assume every group and event "
+            "stayed on"
+        )
+    elif coverage.has_gaps:
+        lines.append(
+            "coverage: facts across a group-off period, an event switch change, or a time the history does "
+            "not cover are cut and not counted"
+        )
+    if facts.complete_from:
+        lines.append(
+            f"lost history: a ring lost records before {(dump.to_ns(facts.complete_from) - records[0].ns) / 1e6:.3f} ms; "
+            "ready waits and IO operations that start before are ambiguous and not counted"
         )
 
     counts: dict[str, int] = {}
@@ -747,9 +857,10 @@ def compute_stats(dump: Dump, facts: "Facts", selection: "Selection") -> list[st
             + f"; {facts.io_unmatched:,} completions without an open operation (whole dump)"
         )
     steals = sum(run.source == "steal" for run in runs)
+    migrations = sum(run.migrated for run in runs)
     lines.append(
-        f"fibers: {len({run.fiber for run in runs}):,} ran, {_count_migrations(runs):,} cpu changes, "
-        f"{steals:,} steals"
+        f"fibers: {len({run.fiber for run in runs}):,} ran, {migrations:,} runs on another CPU than the "
+        f"fiber's previous run, {steals:,} steals"
     )
 
     depths: dict[int, int] = {}
@@ -769,8 +880,9 @@ def compute_stats(dump: Dump, facts: "Facts", selection: "Selection") -> list[st
             lengths[run.queue_length] = lengths.get(run.queue_length, 0) + 1
     if lengths or unknown_lengths:
         lines.append(
-            "ready queue length at dequeue (the dequeued fiber included; unknown before a CPU's first park or "
-            "while a group was off):"
+            "ready queue length at dequeue, an estimate from the enqueues and dequeues seen (the dequeued "
+            "fiber included; unknown in a dump where a ring lost records, after a FIBER gap, and after a "
+            "dequeue from a queue counted empty):"
         )
         lines += _histogram(lengths, "length") if lengths else []
         lines.append(f"    length=unknown    {unknown_lengths:>12,}")
@@ -955,19 +1067,100 @@ def _annotations(record: Record) -> list[tuple[str, str]]:
     return display_args(record.event, record.values)
 
 
+@dataclass
+class _FiberState:
+    """One slice of a fiber's state track: running, ready, suspended, or not running when the reason is not
+    proven."""
+
+    start_ns: int
+    end_ns: int
+    name: str
+    annotations: list[tuple[str, str]]
+
+
+def _get_fiber_states(
+    dump: Dump, facts: "Facts", selection: "Selection"
+) -> dict[int, list[_FiberState]]:
+    """The state slices of each fiber, from the runs and ready waits of the selection. A state ends at the
+    first time FIBER is not proven recorded; a ready wait that is not ok or a suspension without a proven
+    enqueue draws no ready or suspended state."""
+    coverage = facts.coverage
+    states: dict[int, list[_FiberState]] = {}
+    runs_of_fiber: dict[int, list["Run"]] = {}
+    for run in facts.runs:
+        runs_of_fiber.setdefault(run.fiber, []).append(run)
+    waits_by_switch_out = {
+        wait.switch_out.eid: wait
+        for wait in facts.ready_waits
+        if wait.switch_out is not None and wait.quality == "ok"
+    }
+
+    def get_end_ns(start: Record, end_cycles: int) -> int:
+        gap = coverage.get_gap_start("wait", start.cycles, end_cycles)
+        return dump.to_ns(gap) if gap is not None else dump.to_ns(end_cycles)
+
+    for fiber, runs in runs_of_fiber.items():
+        fiber_states = states.setdefault(fiber, [])
+        for index, run in enumerate(runs):
+            if not selection.keep_run(run):
+                continue
+            label = dump.epochs[run.epoch.epoch_id].get_label()
+            end = run.end if run.end is not None else run.last
+            fiber_states.append(
+                _FiberState(
+                    run.record.ns,
+                    end.ns,
+                    f"running {label}",
+                    [("quality", run.quality)],
+                )
+            )
+            if run.end is None or run.end.event.role != "FiberSwitchOut":
+                continue
+            wait = waits_by_switch_out.get(run.end.eid)
+            if wait is not None:
+                fiber_states.append(
+                    _FiberState(
+                        run.end.ns, wait.enqueue.ns, "suspended", _annotations(run.end)
+                    )
+                )
+                continue
+            following = (
+                runs[index + 1].record.cycles if index + 1 < len(runs) else coverage.end
+            )
+            fiber_states.append(
+                _FiberState(
+                    run.end.ns,
+                    get_end_ns(run.end, max(following, run.end.cycles)),
+                    "not running",
+                    _annotations(run.end),
+                )
+            )
+    for wait in facts.ready_waits:
+        if wait.quality not in ("ok", "cut") or not selection.keep_wait(wait):
+            continue
+        end_ns = wait.run.record.ns
+        if wait.quality == "cut":
+            end_ns = get_end_ns(wait.enqueue, wait.run.record.cycles)
+        states.setdefault(wait.run.fiber, []).append(
+            _FiberState(wait.enqueue.ns, end_ns, "ready", _annotations(wait.enqueue))
+        )
+    return states
+
+
 class _PerfettoExport:
     """Emits the records of a dump in eid order: runs and parks from the facts as slices on the track of
-    the owning thread, fiber states on a track per fiber, flows from enqueue to run and from IO enqueue to
-    completion, every other kept record as an instant."""
+    the owning thread, every other kept record as an instant, flows from enqueue to run and from IO enqueue
+    to completion; then the fiber state slices on a track per fiber, clipped to the --begin / --end window.
+    """
 
     def __init__(
         self, dump: Dump, facts: "Facts", selection: "Selection", writer: PerfettoWriter
     ) -> None:
         self.dump = dump
+        self.facts = facts
         self.writer = writer
         self.selection = selection
         self.fiber_tracks: dict[int, int] = {}
-        self.fiber_open: set[int] = set()
         self.thread_open: dict[int, object] = {}
         self.kept: list[bool] = [
             selection.keep_record(record) for record in dump.records
@@ -1022,22 +1215,6 @@ class _PerfettoExport:
             self.fiber_tracks[fiber] = uuid
         return self.fiber_tracks[fiber]
 
-    def set_fiber_state(
-        self,
-        fiber: int,
-        ns: int,
-        name: str | None,
-        annotations: list[tuple[str, str]] | None = None,
-    ) -> None:
-        """End the open state slice of fiber; begin the state name unless it is None."""
-        track = self.get_fiber_track(fiber)
-        if fiber in self.fiber_open:
-            self.writer.event(ns, track, SLICE_END)
-            self.fiber_open.discard(fiber)
-        if name is not None:
-            self.writer.event(ns, track, SLICE_BEGIN, name, annotations)
-            self.fiber_open.add(fiber)
-
     def apply(self, record: Record, action: str, fact: object) -> None:
         from ci.commands.trace_facts import Park, Run
 
@@ -1046,22 +1223,9 @@ class _PerfettoExport:
         if action != "begin":
             if self.thread_open.get(track) is fact:
                 del self.thread_open[track]
-                writer.event(record.ns, track, SLICE_END)
-            if isinstance(fact, Run):
-                if fact.end is not None and fact.end.event.role == "FiberSwitchOut":
-                    self.set_fiber_state(
-                        fact.fiber, record.ns, "suspended", _annotations(fact.end)
-                    )
-                else:
-                    self.set_fiber_state(fact.fiber, record.ns, None)
-                if fact.end is not None and fact.end.event.role == "FiberStop":
-                    writer.event(
-                        record.ns,
-                        self.get_fiber_track(fact.fiber),
-                        INSTANT,
-                        "stop",
-                        _annotations(fact.end),
-                    )
+                end = fact.end if isinstance(fact, (Park, Run)) else None
+                annotations = _annotations(end) if action == "end" and end else None
+                writer.event(record.ns, track, SLICE_END, annotations=annotations)
             return
         if track in self.thread_open:
             writer.event(record.ns, track, SLICE_END)
@@ -1075,11 +1239,6 @@ class _PerfettoExport:
                 f"fiber {format_fiber(fact.fiber)}",
                 _annotations(record) + [("quality", fact.quality)],
                 terminating_flows=[flow] if flow else [],
-            )
-            self.set_fiber_state(
-                fact.fiber,
-                record.ns,
-                f"running {self.dump.epochs[record.epoch].get_label()}",
             )
         elif isinstance(fact, Park):
             writer.event(
@@ -1116,7 +1275,43 @@ class _PerfettoExport:
                 if action == "last":
                     self.apply(record, action, fact)
             written += self.kept[record.eid]
+        self.write_fiber_states()
         return written
+
+    def write_fiber_states(self) -> None:
+        """The state slices of each fiber in time order, clipped to the --begin / --end window; a stop is
+        an instant."""
+        origin = self.dump.records[0].ns if self.dump.records else 0
+        window_begin = origin + int(self.selection.begin * 1000)
+        window_end = (
+            origin + int(self.selection.end * 1000) if self.selection.end else NEVER_NS
+        )
+        for fiber, states in _get_fiber_states(
+            self.dump, self.facts, self.selection
+        ).items():
+            last_end = window_begin
+            for state in sorted(states, key=lambda item: item.start_ns):
+                start_ns = max(state.start_ns, last_end)
+                end_ns = min(state.end_ns, window_end)
+                if end_ns <= start_ns:
+                    continue
+                track = self.get_fiber_track(fiber)
+                self.writer.event(
+                    start_ns, track, SLICE_BEGIN, state.name, state.annotations
+                )
+                self.writer.event(end_ns, track, SLICE_END)
+                last_end = end_ns
+        for run in self.facts.runs:
+            end = run.end
+            if end is None or end.event.role != "FiberStop" or not self.kept[end.eid]:
+                continue
+            self.writer.event(
+                end.ns,
+                self.get_fiber_track(run.fiber),
+                INSTANT,
+                "stop",
+                _annotations(end),
+            )
 
     def write_record(self, record: Record) -> None:
         """The instant of a kept record that no slice stands for, and the width counter."""
@@ -1136,10 +1331,6 @@ class _PerfettoExport:
                 flows=[flow] if flow and starts else [],
                 terminating_flows=[flow] if flow and not starts else [],
             )
-            if role == "FiberEnqueue":
-                self.set_fiber_state(
-                    record.get("fiber"), record.ns, "ready", _annotations(record)
-                )
         if role == "WindowVerdict":
             writer.event(record.ns, WIDTH_TRACK, COUNTER, counter=record.get("width"))
         elif role == "Grow":
@@ -1153,6 +1344,7 @@ class _PerfettoExport:
 ROOT_TRACK, FIBERS_TRACK, WIDTH_TRACK = 1, 2, 3
 # Track uuid of ring epoch i: THREAD_TRACKS + i.
 THREAD_TRACKS = 1000
+NEVER_NS = 1 << 64
 
 
 def cmd_trace_perfetto(path: str, params: TraceParams) -> None:
