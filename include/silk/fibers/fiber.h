@@ -162,6 +162,13 @@ public:
         // Allocate per-CPU latency profilers.
         bool enableProfiler = false;
 
+        // Event tracer: slots per thread ring (32 bytes each, a power of two; zero disables the
+        // tracer), rings for threads other than the scheduler and worker threads, and the initially
+        // enabled trace groups.
+        uint32_t traceBufferSlots = 32 * 1024;
+        uint16_t traceExternalBuffers = 16;
+        uint64_t traceGroups = 0;
+
         // Disable work-stealing. Set to study the effect of work-stealing in
         // isolation (e.g. head-of-line blocking benchmarks). Stealing distributes
         // the work behind every width transition, so this also pins the processor
@@ -791,7 +798,7 @@ private:
     static bool handleExpiredWaiters(ProcessorState * processor) noexcept;
     static void handleExpiredWaitersSlow(ProcessorState * processor, SleepFuture * sleepFuture, uint64_t nowCycles) noexcept;
     static void runFiber(Fiber * fiber, CpuTimer * timer) noexcept;
-    static void runThreadWorker() noexcept;
+    static void runThreadWorker(uint16_t workerNumber) noexcept;
 
     //
     // State.

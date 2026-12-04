@@ -15,7 +15,8 @@ int main(int argc, char ** argv)
     silk::installCrashDumper();
 
     silk::initialize();
-    silk::FiberScheduler::Options options{.enableProfiler = true};
+    // Every trace group on: each scheduler test also runs every probe.
+    silk::FiberScheduler::Options options{.enableProfiler = true, .traceGroups = UINT64_MAX};
     silk::FiberScheduler::initialize(&options);
 
     int r = RUN_ALL_TESTS();

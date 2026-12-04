@@ -273,8 +273,8 @@ struct FiberScheduler::ProxyFiberSlot
 /**
  * Partitions scheduler thread CPU time into named buckets without gaps or
  * double-counting. Call start() once to begin timing the first bucket, then
- * reset() on every transition: it flushes elapsed time into the active counter
- * and begins timing the next one.
+ * reset() on every transition: it flushes elapsed time into the active counter,
+ * begins timing the next one, and returns the TSC value of the transition.
  */
 struct FiberScheduler::CpuTimer
 {
@@ -284,7 +284,7 @@ struct FiberScheduler::CpuTimer
         counterRunning = counter;
     }
 
-    void reset(uint32_t counter, uint16_t cpu) noexcept
+    uint64_t reset(uint32_t counter, uint16_t cpu) noexcept
     {
         uint64_t now = Tsc::getCycles();
         uint64_t elapsedNs = Tsc::cyclesToNanoseconds(now - startedCycles);
@@ -292,6 +292,7 @@ struct FiberScheduler::CpuTimer
 
         startedCycles = now;
         counterRunning = counter;
+        return now;
     }
 
     uint64_t startedCycles = 0;
