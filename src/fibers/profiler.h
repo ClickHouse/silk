@@ -39,7 +39,7 @@ class Profiler
 {
 public:
     /**
-     * Enqueue a profile event. Called by the scheduler thread.
+     * Enqueue a profile event. Called only by the thread that constructed the profiler.
      * Returns true on success, false if the ring was full and the event was dropped.
      */
     [[nodiscard]] bool enqueue(ProfileEvent event) noexcept;
@@ -70,6 +70,9 @@ private:
     //
     // State.
     //
+
+    /** The only thread that may enqueue: the thread that constructed the profiler. */
+    pid_t producerThreadId = getThreadId();
 
     alignas(kCacheLineSize) std::atomic<uint64_t> writeIndex{};
     alignas(kCacheLineSize) std::atomic<uint64_t> readIndex{};
