@@ -1,42 +1,78 @@
 """SQLite index of a silk trace dump, the query interface for agents: ./bb trace index|schema|sql|report."""
 
-import bisect
 import os
 import re
 import sqlite3
 import sys
-from dataclasses import dataclass, field
 
 from ci.commands.process import log
 from ci.commands.trace import (
+    FIBER_NAMES,
     INVALID_PROCESSOR,
+    MASK_HISTORY_SIZE,
     POINTER_NAMES,
     Dump,
     Event,
     Record,
-    FIBER_NAMES,
     TraceParams,
+    check_output_path,
     decode_text,
     fiber_label,
     load_fiber_names,
     load_symbols,
     read_dump,
 )
+from ci.commands.trace_facts import Facts, Run, build_facts
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 # The derived tables, their grain, and what each column means. Stored in the doc table, printed by schema.
 DOCS: dict[str, tuple[str, dict[str, str]]] = {
-    "meta": ("one row per property of the dump", {}),
+    "meta": (
+        "one row per property of the dump: schema_version, tsc_frequency, origin_ns, records, mask_history "
+        "(absent: the dump has no group mask history and every group counts as always on; complete; partial: "
+        "older changes are lost and every group counts as off before the first one), capture_start_ns, "
+        "dropped_continuation (two-slot records whose second slot is not a continuation), "
+        "dropped_before_capture, unknown_records, io_unmatched_completions",
+        {},
+    ),
     "ring": (
         "one row per thread ring of the dump",
         {
             "ring_id": "ring index in the dump; event.ring_id joins here",
-            "kind": "scheduler, worker, external or none (free)",
+            "kind": "kind of the ring's owner at the dump: scheduler, worker, external or none (free)",
             "processor": "CPU of a scheduler ring; NULL for other kinds",
-            "thread_id": "kernel thread id of the ring's last owner",
+            "thread_id": "kernel thread id of the ring's owner at the dump; ring_epoch has every owner",
             "capacity": "slots of the ring",
-            "slots": "slots present in the dump; capacity means the ring wrapped and older records are lost",
+            "slots": "slots present in the dump",
+            "first_slot": "write index of the first slot in the dump",
+            "valid_from_slot": "write index of the first valid slot; older records are lost",
+            "owner_start_slot": "write index at which the owner at the dump attached",
+            "dropped_continuation": "two-slot records of the ring dropped because the second slot is not a continuation",
+            "dropped_before_capture": "records of the ring dropped because they precede the capture start",
+        },
+    ),
+    "ring_epoch": (
+        "one row per owner of a ring: the slots from its ThreadAttach record (or the first valid slot) to the next attach",
+        {
+            "epoch_id": "event.epoch_id and fiber_run.epoch_id join here",
+            "ring_id": "the ring",
+            "first_slot": "first write index of the epoch",
+            "kind": "scheduler, worker, external, or none when the owner is unknown",
+            "thread_id": "kernel thread id of the owner; NULL when unknown",
+            "processor": "CPU of a scheduler owner; NULL otherwise",
+            "attach_eid": "the ThreadAttach record; NULL for an epoch that starts at the first valid slot",
+            "quality": "ok, or unknown: records of a previous owner whose ThreadAttach is lost",
+        },
+    ),
+    "mask_change": (
+        "one row per group mask change of the dump's mask history, the first one the mask at initialize when "
+        "meta mask_history is complete",
+        {
+            "change_id": "position in the history",
+            "ts_ns": "time of the change, nanoseconds since the first record (negative before it)",
+            "groups": "the group mask from then on",
+            "group_names": "names of the enabled groups",
         },
     ),
     "event_type": (
@@ -57,13 +93,16 @@ DOCS: dict[str, tuple[str, dict[str, str]]] = {
     "event": (
         "one row per record; typed arguments are in the ev_<provider>_<event> views",
         {
-            "eid": "event id, increasing in time order across rings and in write order inside a ring",
+            "eid": "position in (TSC, ring_id, slot) order; TSC values of different CPUs are not ordered exactly, "
+            "and may step back inside a ring, so order by (ring_id, slot) for the sequence of one ring",
             "ring_id": "ring that holds the record; joins ring",
-            "slot": "write position in the ring",
+            "slot": "write index in the ring",
+            "epoch_id": "the ring owner that wrote the record; joins ring_epoch",
             "type_id": "event id of the record; joins event_type",
-            "ts_ns": "nanoseconds since the first record; may step back inside a ring (a probe reuses an earlier TSC read), so order by eid, not ts_ns, for sequence",
+            "ts_ns": "nanoseconds since the first record",
             "cpu": "CPU the writing thread ran on",
-            "actor_run_id": "the fiber_run during which the record was written in this ring; NULL outside a run",
+            "actor_run_id": "the fiber_run during which the record was written in this ring; NULL outside a "
+            "run and where FIBER was off",
         },
     ),
     "fiber_run": (
@@ -72,17 +111,22 @@ DOCS: dict[str, tuple[str, dict[str, str]]] = {
             "run_id": "eid of the FiberRun record",
             "fiber_id": "the fiber; joins fiber",
             "ring_id": "ring of the executing thread",
+            "epoch_id": "owner of the ring during the run; joins ring_epoch",
             "exec_cpu": "CPU the run started on",
-            "source": "local (dispatch pass of a scheduler thread), steal (steal loop), worker (thread-mode worker), external",
+            "source": "local (dispatch pass of a scheduler thread), steal (steal loop), worker (thread-mode "
+            "worker), external, none or unknown (a ring owner that is not known)",
             "victim_cpu": "the queue a stolen run came from; NULL otherwise",
-            "pass_id": "dispatch_pass that ran it; NULL for steal, worker and runs of an incomplete pass",
+            "pass_id": "dispatch_pass that ran it; NULL for steal, worker and the runs of a pass that is not "
+            "in the dump or not covered by SCHED",
             "start_ns": "FiberRun time",
-            "end_ns": "FiberSwitchOut / FiberStop time; NULL when the dump ends inside the run",
+            "end_ns": "FiberSwitchOut / FiberStop time; NULL unless quality is ok",
+            "last_ns": "time of the last record of the ring written during the run",
             "end_kind": "switch_out, stop, or NULL",
             "callback": "suspend callback address of a switch_out",
             "callback_name": "symbol of callback when the index was built with --binary",
             "result": "fiber result of a stop",
-            "quality": "ok, or right_open when the run never ended in the dump",
+            "quality": "ok; right_open when the dump ends inside the run; cut when FIBER was off or the ring "
+            "changed owner during the run, so its end is unknown",
         },
     ),
     "ready_wait": (
@@ -93,13 +137,20 @@ DOCS: dict[str, tuple[str, dict[str, str]]] = {
             "enqueue_eid": "the FiberEnqueue record",
             "enqueue_kind": "HOME, MIGRATE, SHARED_QUEUE_FULL, SHARED_THREAD_MODE or PROXY",
             "target_cpu": "the queue the fiber went to; NULL for the shared queue",
-            "waker_run_id": "the run that enqueued it (its actor_run_id); NULL when no fiber ran, e.g. a completion drain, a sleep expiry or an external thread",
+            "enqueue_actor_run_id": "the run that wrote the FiberEnqueue (its actor_run_id); NULL outside a run",
+            "waker_run_id": "the run that woke the fiber: the run of the last FiberWakeWhileSuspending of the "
+            "fiber before the enqueue (a wake during the fiber's suspend callback, enqueued later by the "
+            "fiber's own scheduler), else enqueue_actor_run_id; NULL when no fiber ran, e.g. a completion "
+            "drain, a sleep expiry or an external thread",
             "waker_fiber_id": "fiber of waker_run_id",
-            "holder_run_id": "the run executing on target_cpu when the fiber was queued there: what it waited behind; NULL when the CPU was idle or parked",
+            "wake_eid": "the FiberWakeWhileSuspending record; NULL for a direct enqueue",
+            "holder_run_id": "the run executing on target_cpu when the fiber was queued there: what it waited "
+            "behind; NULL when the CPU was idle or parked, or its ring does not show the time",
             "holder_fiber_id": "fiber of holder_run_id",
             "enqueue_ns": "FiberEnqueue time",
             "run_ns": "FiberRun time",
             "wait_ns": "run_ns - enqueue_ns",
+            "quality": "ok, or cut when FIBER was off between the enqueue and the run: the pair is not proven",
         },
     ),
     "dispatch_pass": (
@@ -113,11 +164,12 @@ DOCS: dict[str, tuple[str, dict[str, str]]] = {
             "distinct_fibers": "distinct fibers among the members",
             "first_run_ns": "start of the first member run",
             "end_ns": "DispatchPass time",
-            "quality": "ok when members = dispatched, left_open when the ring starts inside the pass",
+            "quality": "ok when members = dispatched; left_open for the first pass of a ring that lost older "
+            "records; cut when FIBER or SCHED was off during the pass; mismatch otherwise",
         },
     ),
     "io_op": (
-        "one row per IO: IoEnqueue to the IoComplete of the same future and processor",
+        "one row per IoEnqueue, paired with the next IoComplete of the same future and processor",
         {
             "op_id": "eid of the IoEnqueue record",
             "future": "IoFuture address (reused by later IOs)",
@@ -125,13 +177,14 @@ DOCS: dict[str, tuple[str, dict[str, str]]] = {
             "opcode": "io_uring opcode",
             "fd": "file descriptor",
             "enqueue_ns": "IoEnqueue time",
-            "complete_eid": "the IoComplete record; NULL when the dump ends before it",
+            "complete_eid": "the IoComplete record; NULL unless quality is ok",
             "complete_ns": "IoComplete time (the completion drain that saw the CQE)",
             "completed_by_cpu": "CPU of the thread that drained the CQE; differs from processor when a steal helper drained it",
             "result": "CQE result",
             "latency_ns": "complete_ns - enqueue_ns: queue before submit + kernel + wait for the drain",
             "enqueue_run_id": "run that issued the IO",
-            "quality": "ok, or right_open",
+            "quality": "ok; right_open when the dump has no completion; ambiguous when a later IoEnqueue "
+            "reused the future and processor first; cut when IO was off between the enqueue and the completion",
         },
     ),
     "park_interval": (
@@ -143,8 +196,10 @@ DOCS: dict[str, tuple[str, dict[str, str]]] = {
             "kind": "TIMED, STANDBY or INDEFINITE",
             "wait_ns": "requested timeout (0 = none)",
             "start_ns": "Park time",
-            "end_ns": "Unpark time; NULL when the dump ends inside the park",
-            "outcome": "WOKEN or EXPIRED",
+            "end_ns": "Unpark time; NULL unless quality is ok",
+            "outcome": "WOKEN or EXPIRED; NULL unless quality is ok",
+            "quality": "ok; right_open when the ring ends inside the park; cut when SCHED was off, the ring "
+            "changed owner, or another Park came before the Unpark",
         },
     ),
     "width_change": (
@@ -156,7 +211,7 @@ DOCS: dict[str, tuple[str, dict[str, str]]] = {
             "to_width": "width after",
             "processor": "producer of a grow, the shrinking processor of a shrink",
             "door": "VOTE, BACKLOG or STANDBY for a grow",
-            "verdict_eid": "the WindowVerdict record of a VOTE grow",
+            "verdict_eid": "the last GROW WindowVerdict before a VOTE grow in the same ring",
         },
     ),
     "doc": ("one row per derived table and column: grain and meaning", {}),
@@ -187,7 +242,7 @@ FROM dispatch_pass WHERE dispatched > 18 AND quality = 'ok' GROUP BY distinct_fi
   SELECT r.exec_cpu, w.wait_ns,
          row_number() OVER (PARTITION BY r.exec_cpu ORDER BY w.wait_ns) AS i,
          count(*) OVER (PARTITION BY r.exec_cpu) AS n
-  FROM ready_wait w JOIN fiber_run r USING(run_id))
+  FROM ready_wait w JOIN fiber_run r USING(run_id) WHERE w.quality = 'ok')
 SELECT exec_cpu, n,
        max(CASE WHEN i = (n + 1) / 2 THEN wait_ns END) AS p50_ns,
        max(CASE WHEN i = (99 * n + 99) / 100 THEN wait_ns END) AS p99_ns,
@@ -198,7 +253,8 @@ FROM w GROUP BY exec_cpu ORDER BY exec_cpu""",
         "wakers",
         "What woke fiber :fiber before each of its runs (use --fiber CPU:COUNTER)?",
         """SELECT r.run_id, r.start_ns, r.exec_cpu, r.source, w.wait_ns, w.enqueue_kind,
-       coalesce(wf.label, 'no fiber') AS waker, r.end_kind, r.callback_name
+       coalesce(wf.label, 'no fiber') AS waker, w.wake_eid IS NOT NULL AS woke_while_suspending,
+       w.quality AS wait_quality, r.end_kind, r.callback_name
 FROM fiber f JOIN fiber_run r USING(fiber_id)
 LEFT JOIN ready_wait w USING(run_id) LEFT JOIN fiber wf ON wf.fiber_id = w.waker_fiber_id
 WHERE f.label = :fiber ORDER BY r.run_id LIMIT 50""",
@@ -212,7 +268,7 @@ WHERE f.label = :fiber ORDER BY r.run_id LIMIT 50""",
 FROM ready_wait w JOIN fiber_run r USING(run_id) JOIN fiber f ON f.fiber_id = w.fiber_id
 LEFT JOIN fiber wf ON wf.fiber_id = w.waker_fiber_id
 LEFT JOIN fiber_run h ON h.run_id = w.holder_run_id LEFT JOIN fiber hf ON hf.fiber_id = h.fiber_id
-ORDER BY w.wait_ns DESC LIMIT 30""",
+WHERE w.quality = 'ok' ORDER BY w.wait_ns DESC LIMIT 30""",
     ),
     (
         "wake-pairs",
@@ -220,6 +276,7 @@ ORDER BY w.wait_ns DESC LIMIT 30""",
         """SELECT wf.label AS waker, f.label AS wakee, r.exec_cpu, count(*) AS wakes, round(avg(w.wait_ns)) AS avg_wait_ns
 FROM ready_wait w JOIN fiber_run r USING(run_id) JOIN fiber f ON f.fiber_id = w.fiber_id
 JOIN fiber wf ON wf.fiber_id = w.waker_fiber_id
+WHERE w.quality = 'ok'
 GROUP BY w.waker_fiber_id, w.fiber_id, r.exec_cpu ORDER BY wakes DESC LIMIT 20""",
     ),
     (
@@ -244,15 +301,15 @@ FROM io_op WHERE quality = 'ok' GROUP BY opcode ORDER BY ops DESC""",
        sum(w.enqueue_ns - r.end_ns) AS off_cpu_ns
 FROM fiber_run r
 LEFT JOIN fiber_run nxt ON nxt.run_id = (SELECT min(run_id) FROM fiber_run x WHERE x.fiber_id = r.fiber_id AND x.run_id > r.run_id)
-LEFT JOIN ready_wait w ON w.run_id = nxt.run_id
+LEFT JOIN ready_wait w ON w.run_id = nxt.run_id AND w.quality = 'ok'
 WHERE r.end_kind = 'switch_out' GROUP BY reason ORDER BY suspends DESC LIMIT 20""",
     ),
     (
         "cpu-time",
         "Per scheduler CPU: time running fibers and time parked, over the span the ring covers.",
         """WITH span AS (SELECT ring_id, max(ts_ns) - min(ts_ns) AS ns FROM event GROUP BY ring_id),
-run AS (SELECT ring_id, sum(end_ns - start_ns) AS ns FROM fiber_run WHERE end_ns IS NOT NULL GROUP BY ring_id),
-park AS (SELECT ring_id, sum(end_ns - start_ns) AS ns FROM park_interval WHERE end_ns IS NOT NULL GROUP BY ring_id)
+run AS (SELECT ring_id, sum(end_ns - start_ns) AS ns FROM fiber_run WHERE quality = 'ok' GROUP BY ring_id),
+park AS (SELECT ring_id, sum(end_ns - start_ns) AS ns FROM park_interval WHERE quality = 'ok' GROUP BY ring_id)
 SELECT g.processor AS cpu, s.ns AS span_ns,
        round(100.0 * coalesce(run.ns, 0) / s.ns, 1) AS fiber_pct,
        round(100.0 * coalesce(park.ns, 0) / s.ns, 1) AS parked_pct
@@ -273,6 +330,14 @@ def _signed(value: int) -> int:
 
 def _view_name(event: Event) -> str:
     return f"ev_{_snake(event.provider)}_{_snake(event.name)}"
+
+
+def _get_fiber_label_sql(column: str) -> str:
+    """SQL for the label of a FiberId column, as fiber_label writes it."""
+    return (
+        f"(({column} >> 46) & 1023) || ':' || ({column} & 70368744177663) || "
+        f"CASE WHEN ({column} >> 56) & 255 THEN '/c' || (({column} >> 56) & 255) ELSE '' END"
+    )
 
 
 def _create_event_tables(db: sqlite3.Connection, events: dict[int, Event]) -> None:
@@ -296,13 +361,11 @@ def _create_event_tables(db: sqlite3.Connection, events: dict[int, Event]) -> No
                 )
             elif arg.type == "fiber":
                 selects.append(f'{column} AS "{arg.name}"')
-                selects.append(
-                    f"(({column} >> 46) & 1023) || ':' || ({column} & 70368744177663) AS \"{arg.name}_label\""
-                )
+                selects.append(f'{_get_fiber_label_sql(column)} AS "{arg.name}_label"')
             elif arg.type == "pointer":
                 selects.append(f'{column} AS "{arg.name}"')
                 selects.append(f"printf('0x%x', {column}) AS \"{arg.name}_hex\"")
-            elif arg.type == "uint" and arg.bits == 16:
+            elif arg.type == "cpu":
                 selects.append(f'NULLIF({column}, {INVALID_PROCESSOR}) AS "{arg.name}"')
             elif arg.type != "text":
                 selects.append(f'{column} AS "{arg.name}"')
@@ -319,66 +382,84 @@ def _create_event_tables(db: sqlite3.Connection, events: dict[int, Event]) -> No
             )
         select_list = "".join(", " + select for select in selects)
         db.execute(
-            f'CREATE VIEW "{_view_name(event)}" AS SELECT e.eid, e.ring_id, e.ts_ns, e.cpu, e.actor_run_id'
-            f'{select_list} FROM "{table}" p JOIN event e USING(eid)'
+            f'CREATE VIEW "{_view_name(event)}" AS SELECT e.eid, e.ring_id, e.slot, e.epoch_id, e.ts_ns, e.cpu, '
+            f'e.actor_run_id{select_list} FROM "{table}" p JOIN event e USING(eid)'
         )
 
 
-@dataclass
-class _Run:
-    """A fiber run being reconstructed."""
+TABLES = """
+    PRAGMA journal_mode = OFF;
+    PRAGMA synchronous = OFF;
+    CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT);
+    CREATE TABLE ring(ring_id INTEGER PRIMARY KEY, kind TEXT, processor INTEGER, thread_id INTEGER,
+                      capacity INTEGER, slots INTEGER, first_slot INTEGER, valid_from_slot INTEGER,
+                      owner_start_slot INTEGER, dropped_continuation INTEGER, dropped_before_capture INTEGER);
+    CREATE TABLE ring_epoch(epoch_id INTEGER PRIMARY KEY, ring_id INTEGER, first_slot INTEGER, kind TEXT,
+                            thread_id INTEGER, processor INTEGER, attach_eid INTEGER, quality TEXT);
+    CREATE TABLE mask_change(change_id INTEGER PRIMARY KEY, ts_ns INTEGER, groups INTEGER, group_names TEXT);
+    CREATE TABLE event_type(type_id INTEGER PRIMARY KEY, provider TEXT, name TEXT, grp TEXT, slots INTEGER,
+                            view TEXT);
+    CREATE TABLE arg_def(type_id INTEGER, pos INTEGER, name TEXT, type TEXT, bits INTEGER,
+                         PRIMARY KEY(type_id, pos));
+    CREATE TABLE enum_label(type_id INTEGER, pos INTEGER, code INTEGER, label TEXT,
+                            PRIMARY KEY(type_id, pos, code));
+    CREATE TABLE fiber(fiber_id INTEGER PRIMARY KEY, label TEXT UNIQUE, name TEXT, entry INTEGER,
+                       entry_name TEXT, cpu INTEGER, counter INTEGER, category INTEGER);
+    CREATE TABLE event(eid INTEGER PRIMARY KEY, ring_id INTEGER, slot INTEGER, epoch_id INTEGER, type_id INTEGER,
+                       ts_ns INTEGER, cpu INTEGER, actor_run_id INTEGER);
+    CREATE TABLE fiber_run(run_id INTEGER PRIMARY KEY, fiber_id INTEGER, ring_id INTEGER, epoch_id INTEGER,
+                           exec_cpu INTEGER, source TEXT, victim_cpu INTEGER, pass_id INTEGER, start_ns INTEGER,
+                           end_ns INTEGER, last_ns INTEGER, end_kind TEXT, callback INTEGER, callback_name TEXT,
+                           result INTEGER, quality TEXT);
+    CREATE TABLE ready_wait(run_id INTEGER PRIMARY KEY, fiber_id INTEGER, enqueue_eid INTEGER,
+                            enqueue_kind TEXT, target_cpu INTEGER, enqueue_actor_run_id INTEGER,
+                            waker_run_id INTEGER, waker_fiber_id INTEGER, wake_eid INTEGER,
+                            holder_run_id INTEGER, holder_fiber_id INTEGER,
+                            enqueue_ns INTEGER, run_ns INTEGER, wait_ns INTEGER, quality TEXT);
+    CREATE TABLE dispatch_pass(pass_id INTEGER PRIMARY KEY, ring_id INTEGER, exec_cpu INTEGER,
+                               dispatched INTEGER, members INTEGER, distinct_fibers INTEGER,
+                               first_run_ns INTEGER, end_ns INTEGER, quality TEXT);
+    CREATE TABLE io_op(op_id INTEGER PRIMARY KEY, future INTEGER, processor INTEGER, opcode INTEGER, fd INTEGER,
+                       enqueue_ns INTEGER, complete_eid INTEGER, complete_ns INTEGER, completed_by_cpu INTEGER,
+                       result INTEGER, latency_ns INTEGER, enqueue_run_id INTEGER, quality TEXT);
+    CREATE TABLE park_interval(park_eid INTEGER PRIMARY KEY, ring_id INTEGER, exec_cpu INTEGER, kind TEXT,
+                               wait_ns INTEGER, start_ns INTEGER, end_ns INTEGER, outcome TEXT, quality TEXT);
+    CREATE TABLE doc(object TEXT, column_name TEXT, meaning TEXT, PRIMARY KEY(object, column_name));
+    CREATE TABLE recipe(name TEXT PRIMARY KEY, question TEXT, sql_text TEXT);
+"""
 
-    run_id: int
-    fiber: int
-    ring: int
-    cpu: int
-    source: str
-    victim: int | None
-    start_ns: int
-    values: list[object] = field(default_factory=list)
+INDEXES = """
+    CREATE INDEX event_by_type ON event(type_id, eid);
+    CREATE INDEX event_by_actor ON event(actor_run_id);
+    CREATE INDEX event_by_ring ON event(ring_id, slot);
+    CREATE INDEX run_by_fiber ON fiber_run(fiber_id, run_id);
+    CREATE INDEX run_by_pass ON fiber_run(pass_id);
+    CREATE INDEX wait_by_waker ON ready_wait(waker_fiber_id);
+"""
 
 
-def build_index(dump: Dump, path: str) -> None:
-    """Write the SQLite index of dump to path, replacing it."""
-    if os.path.exists(path):
-        os.remove(path)
-    db = sqlite3.connect(path)
-    db.executescript("""
-        PRAGMA journal_mode = OFF;
-        PRAGMA synchronous = OFF;
-        CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT);
-        CREATE TABLE ring(ring_id INTEGER PRIMARY KEY, kind TEXT, processor INTEGER, thread_id INTEGER,
-                          capacity INTEGER, slots INTEGER);
-        CREATE TABLE event_type(type_id INTEGER PRIMARY KEY, provider TEXT, name TEXT, grp TEXT, slots INTEGER,
-                                view TEXT);
-        CREATE TABLE arg_def(type_id INTEGER, pos INTEGER, name TEXT, type TEXT, bits INTEGER,
-                             PRIMARY KEY(type_id, pos));
-        CREATE TABLE enum_label(type_id INTEGER, pos INTEGER, code INTEGER, label TEXT,
-                                PRIMARY KEY(type_id, pos, code));
-        CREATE TABLE fiber(fiber_id INTEGER PRIMARY KEY, label TEXT UNIQUE, name TEXT, entry INTEGER,
-                           entry_name TEXT, cpu INTEGER, counter INTEGER, category INTEGER);
-        CREATE TABLE event(eid INTEGER PRIMARY KEY, ring_id INTEGER, slot INTEGER, type_id INTEGER, ts_ns INTEGER,
-                           cpu INTEGER, actor_run_id INTEGER);
-        CREATE TABLE fiber_run(run_id INTEGER PRIMARY KEY, fiber_id INTEGER, ring_id INTEGER, exec_cpu INTEGER,
-                               source TEXT, victim_cpu INTEGER, pass_id INTEGER, start_ns INTEGER, end_ns INTEGER,
-                               end_kind TEXT, callback INTEGER, callback_name TEXT, result INTEGER, quality TEXT);
-        CREATE TABLE ready_wait(run_id INTEGER PRIMARY KEY, fiber_id INTEGER, enqueue_eid INTEGER,
-                                enqueue_kind TEXT, target_cpu INTEGER, waker_run_id INTEGER, waker_fiber_id INTEGER,
-                                holder_run_id INTEGER, holder_fiber_id INTEGER,
-                                enqueue_ns INTEGER, run_ns INTEGER, wait_ns INTEGER);
-        CREATE TABLE dispatch_pass(pass_id INTEGER PRIMARY KEY, ring_id INTEGER, exec_cpu INTEGER,
-                                   dispatched INTEGER, members INTEGER, distinct_fibers INTEGER,
-                                   first_run_ns INTEGER, end_ns INTEGER, quality TEXT);
-        CREATE TABLE io_op(op_id INTEGER PRIMARY KEY, future INTEGER, processor INTEGER, opcode INTEGER, fd INTEGER,
-                           enqueue_ns INTEGER, complete_eid INTEGER, complete_ns INTEGER, completed_by_cpu INTEGER,
-                           result INTEGER, latency_ns INTEGER, enqueue_run_id INTEGER, quality TEXT);
-        CREATE TABLE park_interval(park_eid INTEGER PRIMARY KEY, ring_id INTEGER, exec_cpu INTEGER, kind TEXT,
-                                   wait_ns INTEGER, start_ns INTEGER, end_ns INTEGER, outcome TEXT);
-        CREATE TABLE doc(object TEXT, column_name TEXT, meaning TEXT, PRIMARY KEY(object, column_name));
-        CREATE TABLE recipe(name TEXT PRIMARY KEY, question TEXT, sql_text TEXT);
-        """)
+def format_enum(record: Record, name: str) -> str:
+    """The enumerator name of the enum argument name of record."""
+    value = record.get(name)
+    arg = record.event.args[record.event.position[name]]
+    return arg.enum_names[value] if value < len(arg.enum_names) else str(value)
 
-    origin = min((record.ns for record in dump.records), default=0)
+
+def _get_run_id(run: Run | None) -> int | None:
+    return run.record.eid if run is not None else None
+
+
+def _get_fiber_id(run: Run | None) -> int | None:
+    return _signed(run.fiber) if run is not None else None
+
+
+def _write_meta(db: sqlite3.Connection, dump: Dump, facts: Facts, origin: int) -> None:
+    if not dump.mask_history:
+        mask_history = "absent"
+    elif len(dump.mask_history) >= MASK_HISTORY_SIZE:
+        mask_history = "partial"
+    else:
+        mask_history = "complete"
     db.executemany(
         "INSERT INTO meta VALUES (?, ?)",
         [
@@ -386,10 +467,41 @@ def build_index(dump: Dump, path: str) -> None:
             ("tsc_frequency", str(dump.frequency)),
             ("origin_ns", str(origin)),
             ("records", str(len(dump.records))),
+            ("mask_history", mask_history),
+            (
+                "capture_start_ns",
+                (
+                    str(dump.to_ns(dump.capture_cycles) - origin)
+                    if dump.capture_cycles
+                    else ""
+                ),
+            ),
+            ("dropped_continuation", str(dump.count_dropped_continuation())),
+            ("dropped_before_capture", str(dump.count_dropped_before_capture())),
+            ("unknown_records", str(dump.unknown_records)),
+            ("io_unmatched_completions", str(facts.io_unmatched)),
         ],
     )
+    group_names = {bit: name for bit, (_, name) in dump.groups.items()}
     db.executemany(
-        "INSERT INTO ring VALUES (?, ?, ?, ?, ?, ?)",
+        "INSERT INTO mask_change VALUES (?, ?, ?, ?)",
+        [
+            (
+                change_id,
+                dump.to_ns(cycles) - origin,
+                _signed(mask),
+                ",".join(
+                    name for bit, name in sorted(group_names.items()) if mask >> bit & 1
+                ),
+            )
+            for change_id, (cycles, mask) in enumerate(dump.mask_history)
+        ],
+    )
+
+
+def _write_rings(db: sqlite3.Connection, dump: Dump) -> None:
+    db.executemany(
+        f"INSERT INTO ring VALUES ({', '.join('?' * 11)})",
         [
             (
                 buffer.index,
@@ -398,10 +510,34 @@ def build_index(dump: Dump, path: str) -> None:
                 buffer.thread_id,
                 buffer.capacity,
                 buffer.slots,
+                buffer.first_slot,
+                buffer.valid_from,
+                buffer.owner_start,
+                buffer.dropped_continuation,
+                buffer.dropped_before_capture,
             )
             for buffer in dump.buffers
         ],
     )
+    db.executemany(
+        "INSERT INTO ring_epoch VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            (
+                epoch.epoch_id,
+                epoch.ring,
+                epoch.first_slot,
+                epoch.kind,
+                epoch.thread_id,
+                epoch.processor,
+                epoch.attach_eid,
+                epoch.quality,
+            )
+            for epoch in dump.epochs
+        ],
+    )
+
+
+def _write_schema(db: sqlite3.Connection, dump: Dump) -> None:
     for event in dump.events.values():
         db.execute(
             "INSERT INTO event_type VALUES (?, ?, ?, ?, ?, ?)",
@@ -426,244 +562,44 @@ def build_index(dump: Dump, path: str) -> None:
                 )
     _create_event_tables(db, dump.events)
 
-    eids = {id(record): eid for eid, record in enumerate(dump.records)}
-    actor: dict[int, int | None] = {}
-    runs: dict[int, _Run] = {}
-    fibers: set[int] = set()
 
-    # Ring-local reconstruction in write order: runs, their actors, dispatch passes, parks.
-    rings: dict[int, list[Record]] = {}
-    for record in dump.records:
-        rings.setdefault(record.buffer, []).append(record)
-
-    run_rows: list[tuple[object, ...]] = []
-    pass_rows: list[tuple[object, ...]] = []
-    park_rows: list[tuple[object, ...]] = []
-    run_pass: dict[int, int] = {}
-    for ring_id, records in rings.items():
-        buffer = dump.buffers[ring_id]
-        current: _Run | None = None
-        steal_victim: dict[int, int] = {}
-        members: list[_Run] = []
-        park: tuple[int, Record] | None = None
-        for record in records:
-            eid = eids[id(record)]
-            name = record.event.name
-            provider = record.event.provider
-            for arg, value in zip(record.event.args, record.values):
-                if arg.type == "fiber":
-                    fibers.add(value)
-            if provider == "Scheduler" and name == "FiberRun":
-                fiber = record.values[0]
-                if fiber in steal_victim:
-                    source, victim = "steal", steal_victim.pop(fiber)
-                elif buffer.kind == "scheduler":
-                    source, victim = "local", None
-                else:
-                    source, victim = buffer.kind, None
-                current = _Run(
-                    eid, fiber, ring_id, record.cpu, source, victim, record.ns - origin
-                )
-                runs[eid] = current
-                if source == "local":
-                    members.append(current)
-            actor[eid] = current.run_id if current else None
-            if provider != "Scheduler":
-                continue
-            if name == "FiberSteal":
-                steal_victim[record.values[0]] = record.get("victim")
-            elif (
-                name in ("FiberSwitchOut", "FiberStop")
-                and current
-                and current.fiber == record.values[0]
-            ):
-                if name == "FiberSwitchOut":
-                    callback = record.get("callback")
-                    current.values = [
-                        record.ns - origin,
-                        "switch_out",
-                        _signed(callback),
-                        POINTER_NAMES.get(callback, "").split("(")[0] or None,
-                        None,
-                    ]
-                else:
-                    current.values = [
-                        record.ns - origin,
-                        "stop",
-                        None,
-                        None,
-                        record.get("result"),
-                    ]
-                current = None
-            elif name == "DispatchPass":
-                dispatched = record.get("dispatched")
-                # A ring that starts inside a pass lost its first members.
-                quality = "ok" if len(members) == dispatched else "left_open"
-                for member in members:
-                    run_pass[member.run_id] = eid
-                pass_rows.append(
-                    (
-                        eid,
-                        ring_id,
-                        buffer.processor,
-                        dispatched,
-                        len(members),
-                        len({member.fiber for member in members}),
-                        members[0].start_ns if members else None,
-                        record.ns - origin,
-                        quality,
-                    )
-                )
-                members = []
-            elif name == "Park":
-                park = (eid, record)
-            elif name == "Unpark" and park:
-                park_eid, park_record = park
-                park_rows.append(
-                    (
-                        park_eid,
-                        ring_id,
-                        buffer.processor,
-                        format_enum(park_record, "kind"),
-                        park_record.get("waitNs"),
-                        park_record.ns - origin,
-                        record.ns - origin,
-                        format_enum(record, "outcome"),
-                    )
-                )
-                park = None
-
-    for run in runs.values():
-        end = run.values or [None, None, None, None, None]
-        run_rows.append(
-            (
-                run.run_id,
-                _signed(run.fiber),
-                run.ring,
-                run.cpu,
-                run.source,
-                run.victim,
-                run_pass.get(run.run_id),
-                run.start_ns,
-                *end,
-                "ok" if run.values else "right_open",
-            )
-        )
-
-    # The runs of each scheduler CPU in start order, to find the run that held a CPU when a fiber was queued there.
-    holders: dict[int, tuple[list[int], list[_Run]]] = {}
-    for run in sorted(runs.values(), key=lambda run: run.start_ns):
-        if dump.buffers[run.ring].kind == "scheduler":
-            starts, cpu_runs = holders.setdefault(
-                dump.buffers[run.ring].processor, ([], [])
-            )
-            starts.append(run.start_ns)
-            cpu_runs.append(run)
-    entries = {
-        record.values[0]: record.get("entry")
-        for record in dump.records
-        if record.event.provider == "Scheduler" and record.event.name == "FiberCreate"
-    }
-
-    # Cross-ring pairing in time order: ready waits and IO operations.
-    ready_rows: list[tuple[object, ...]] = []
-    io_rows: list[tuple[object, ...]] = []
-    enqueues: dict[int, tuple[int, Record]] = {}
-    ios: dict[tuple[int, int], tuple[int, Record]] = {}
+def _write_events(
+    db: sqlite3.Connection, dump: Dump, facts: Facts, origin: int
+) -> None:
     event_rows: list[tuple[object, ...]] = []
     payloads: dict[str, list[tuple[object, ...]]] = {}
-    for eid, record in enumerate(dump.records):
+    tables = {event.id: "p_" + _view_name(event)[3:] for event in dump.events.values()}
+    fibers: set[int] = set()
+    entries: dict[int, int] = {}
+    actor = facts.actor
+    for record in dump.records:
+        run = actor[record.eid]
         event_rows.append(
             (
-                eid,
+                record.eid,
                 record.buffer,
                 record.slot,
+                record.epoch,
                 record.event.id,
                 record.ns - origin,
                 record.cpu,
-                actor.get(eid),
+                run.record.eid if run is not None else None,
             )
         )
-        if record.event.id >= 0:
-            table = "p_" + _view_name(record.event)[3:]
-            payloads.setdefault(table, []).append(
-                (
-                    eid,
-                    *(
-                        decode_text(value) if arg.type == "text" else _signed(value)
-                        for arg, value in zip(record.event.args, record.values)
-                    ),
-                )
-            )
-        if record.event.provider != "Scheduler":
+        if record.event.id < 0:
             continue
-        name = record.event.name
-        if name == "FiberEnqueue":
-            enqueues[record.values[0]] = (eid, record)
-        elif name == "FiberRun" and record.values[0] in enqueues:
-            enqueue_eid, enqueue = enqueues.pop(record.values[0])
-            waker = actor.get(enqueue_eid)
-            target = enqueue.get("target")
-            holder = _find_holder(holders, target, enqueue.ns - origin)
-            ready_rows.append(
-                (
-                    eid,
-                    _signed(record.values[0]),
-                    enqueue_eid,
-                    format_enum(enqueue, "kind"),
-                    None if target == INVALID_PROCESSOR else target,
-                    waker,
-                    _signed(runs[waker].fiber) if waker is not None else None,
-                    holder.run_id if holder else None,
-                    _signed(holder.fiber) if holder else None,
-                    enqueue.ns - origin,
-                    record.ns - origin,
-                    record.ns - enqueue.ns,
-                )
-            )
-        elif name == "IoEnqueue":
-            ios[(record.get("future"), record.get("processor"))] = (eid, record)
-        elif name == "IoComplete":
-            key = (record.get("future"), record.get("processor"))
-            if key in ios:
-                op_eid, op = ios.pop(key)
-                io_rows.append(
-                    (
-                        op_eid,
-                        _signed(key[0]),
-                        key[1],
-                        op.get("opcode"),
-                        op.get("fd"),
-                        op.ns - origin,
-                        eid,
-                        record.ns - origin,
-                        record.cpu,
-                        record.get("result"),
-                        record.ns - op.ns,
-                        actor.get(op_eid),
-                        "ok",
-                    )
-                )
-    for (future, processor), (op_eid, op) in ios.items():
-        io_rows.append(
-            (
-                op_eid,
-                _signed(future),
-                processor,
-                op.get("opcode"),
-                op.get("fd"),
-                op.ns - origin,
-                None,
-                None,
-                None,
-                None,
-                None,
-                actor.get(op_eid),
-                "right_open",
-            )
-        )
-
-    db.executemany("INSERT INTO event VALUES (?, ?, ?, ?, ?, ?, ?)", event_rows)
+        values: list[object] = [record.eid]
+        for arg, value in zip(record.event.args, record.values):
+            if arg.type == "text":
+                values.append(decode_text(value))
+                continue
+            if arg.type == "fiber":
+                fibers.add(value)
+            values.append(_signed(value))
+        payloads.setdefault(tables[record.event.id], []).append(tuple(values))
+        if record.event.role == "FiberCreate":
+            entries.setdefault(record.get("fiber"), record.get("entry"))
+    db.executemany(f"INSERT INTO event VALUES ({', '.join('?' * 8)})", event_rows)
     for table, rows in payloads.items():
         marks = ", ".join("?" * len(rows[0]))
         db.executemany(f'INSERT INTO "{table}" VALUES ({marks})', rows)
@@ -683,23 +619,139 @@ def build_index(dump: Dump, path: str) -> None:
             for fiber in fibers
         ],
     )
-    db.executemany(f"INSERT INTO fiber_run VALUES ({', '.join('?' * 14)})", run_rows)
-    db.executemany(f"INSERT INTO ready_wait VALUES ({', '.join('?' * 12)})", ready_rows)
+
+
+def _write_facts(db: sqlite3.Connection, facts: Facts, origin: int) -> None:
+    run_rows: list[tuple[object, ...]] = []
+    for run in facts.runs:
+        end = run.end
+        switch_out = end is not None and end.event.role == "FiberSwitchOut"
+        callback = end.get("callback") if end is not None and switch_out else None
+        run_rows.append(
+            (
+                run.record.eid,
+                _signed(run.fiber),
+                run.record.buffer,
+                run.epoch.epoch_id,
+                run.record.cpu,
+                run.source,
+                run.victim,
+                run.pass_record.eid if run.pass_record is not None else None,
+                run.record.ns - origin,
+                end.ns - origin if end is not None else None,
+                run.last.ns - origin,
+                None if end is None else "switch_out" if switch_out else "stop",
+                _signed(callback) if callback is not None else None,
+                (
+                    POINTER_NAMES.get(callback, "").split("(")[0] or None
+                    if callback is not None
+                    else None
+                ),
+                end.get("result") if end is not None and not switch_out else None,
+                run.quality,
+            )
+        )
+    db.executemany(f"INSERT INTO fiber_run VALUES ({', '.join('?' * 16)})", run_rows)
+
     db.executemany(
-        f"INSERT INTO dispatch_pass VALUES ({', '.join('?' * 9)})", pass_rows
+        f"INSERT INTO ready_wait VALUES ({', '.join('?' * 15)})",
+        [
+            (
+                wait.run.record.eid,
+                _signed(wait.run.fiber),
+                wait.enqueue.eid,
+                format_enum(wait.enqueue, "kind"),
+                wait.target,
+                _get_run_id(wait.actor),
+                _get_run_id(wait.waker),
+                _get_fiber_id(wait.waker),
+                wait.wake.eid if wait.wake is not None else None,
+                _get_run_id(wait.holder),
+                _get_fiber_id(wait.holder),
+                wait.enqueue.ns - origin,
+                wait.run.record.ns - origin,
+                wait.run.record.ns - wait.enqueue.ns,
+                wait.quality,
+            )
+            for wait in facts.ready_waits
+        ],
     )
+    db.executemany(
+        f"INSERT INTO dispatch_pass VALUES ({', '.join('?' * 9)})",
+        [
+            (
+                item.record.eid,
+                item.record.buffer,
+                item.epoch.processor,
+                item.dispatched,
+                len(item.members),
+                len({member.fiber for member in item.members}),
+                item.members[0].record.ns - origin if item.members else None,
+                item.record.ns - origin,
+                item.quality,
+            )
+            for item in facts.passes
+        ],
+    )
+    io_rows: list[tuple[object, ...]] = []
+    for op in facts.io_ops:
+        complete = op.complete
+        io_rows.append(
+            (
+                op.enqueue.eid,
+                _signed(op.future),
+                op.processor,
+                op.enqueue.get("opcode"),
+                op.enqueue.get("fd"),
+                op.enqueue.ns - origin,
+                complete.eid if complete is not None else None,
+                complete.ns - origin if complete is not None else None,
+                complete.cpu if complete is not None else None,
+                complete.get("result") if complete is not None else None,
+                complete.ns - op.enqueue.ns if complete is not None else None,
+                _get_run_id(op.actor),
+                op.quality,
+            )
+        )
     db.executemany(f"INSERT INTO io_op VALUES ({', '.join('?' * 13)})", io_rows)
     db.executemany(
-        f"INSERT INTO park_interval VALUES ({', '.join('?' * 8)})", park_rows
+        f"INSERT INTO park_interval VALUES ({', '.join('?' * 9)})",
+        [
+            (
+                park.record.eid,
+                park.record.buffer,
+                park.epoch.processor,
+                format_enum(park.record, "kind"),
+                park.record.get("waitNs"),
+                park.record.ns - origin,
+                park.end.ns - origin if park.end is not None else None,
+                format_enum(park.end, "outcome") if park.end is not None else None,
+                park.quality,
+            )
+            for park in facts.parks
+        ],
     )
 
-    if "Scheduler" in {event.provider for event in dump.events.values()}:
+
+def _write_index(db: sqlite3.Connection, dump: Dump) -> None:
+    db.executescript(TABLES)
+    facts = build_facts(dump)
+    origin = dump.records[0].ns if dump.records else 0
+    _write_meta(db, dump, facts, origin)
+    _write_rings(db, dump)
+    _write_schema(db, dump)
+    _write_events(db, dump, facts, origin)
+    _write_facts(db, facts, origin)
+
+    roles = {event.role for event in dump.events.values()}
+    if {"WindowVerdict", "Grow", "Shrink"} <= roles:
         db.execute(
             """CREATE VIEW width_change AS
             SELECT g.eid AS change_eid, g.ts_ns, 'grow' AS change, g."from" AS from_width, g."from" + 1 AS to_width,
                    g.producer AS processor, g.door,
-                   CASE WHEN g.door = 'VOTE' THEN (SELECT max(v.eid) FROM ev_scheduler_window_verdict v
-                        WHERE v.ring_id = g.ring_id AND v.eid < g.eid AND v.action = 'GROW') END AS verdict_eid
+                   CASE WHEN g.door = 'VOTE' THEN (SELECT v.eid FROM ev_scheduler_window_verdict v
+                        WHERE v.ring_id = g.ring_id AND v.slot < g.slot AND v.action = 'GROW'
+                        ORDER BY v.slot DESC LIMIT 1) END AS verdict_eid
             FROM ev_scheduler_grow g
             UNION ALL
             SELECT s.eid, s.ts_ns, 'shrink', s."from", s."to", s.processor, NULL, NULL FROM ev_scheduler_shrink s"""
@@ -710,49 +762,36 @@ def build_index(dump: Dump, path: str) -> None:
         for column, meaning in columns.items():
             db.execute("INSERT INTO doc VALUES (?, ?, ?)", (table, column, meaning))
     db.executemany("INSERT INTO recipe VALUES (?, ?, ?)", RECIPES)
-
-    db.executescript("""
-        CREATE INDEX event_by_type ON event(type_id, eid);
-        CREATE INDEX event_by_actor ON event(actor_run_id);
-        CREATE INDEX run_by_fiber ON fiber_run(fiber_id, run_id);
-        CREATE INDEX run_by_pass ON fiber_run(pass_id);
-        CREATE INDEX wait_by_waker ON ready_wait(waker_fiber_id);
-        """)
+    db.executescript(INDEXES)
     db.commit()
-    db.close()
 
 
-def _find_holder(
-    holders: dict[int, tuple[list[int], list[_Run]]], cpu: int, ns: int
-) -> _Run | None:
-    """The run that was executing on scheduler CPU cpu at time ns, if any."""
-    if cpu not in holders:
-        return None
-    starts, cpu_runs = holders[cpu]
-    index = bisect.bisect_right(starts, ns) - 1
-    if index < 0:
-        return None
-    run = cpu_runs[index]
-    end = run.values[0] if run.values else None
-    if end is not None and isinstance(end, int) and end <= ns:
-        return None
-    return run
-
-
-def format_enum(record: Record, name: str) -> str:
-    """The enumerator name of the enum argument name of record."""
-    for arg, value in zip(record.event.args, record.values):
-        if arg.name == name:
-            return arg.enum_names[value] if value < len(arg.enum_names) else str(value)
-    raise KeyError(name)
+def build_index(dump: Dump, path: str) -> None:
+    """Write the SQLite index of dump to path. It is built in a temporary file next to path, which replaces
+    path only when the index is complete."""
+    directory = os.path.dirname(os.path.abspath(path))
+    temporary = os.path.join(directory, f".{os.path.basename(path)}.{os.getpid()}.tmp")
+    if os.path.exists(temporary):
+        os.remove(temporary)
+    try:
+        db = sqlite3.connect(temporary)
+        try:
+            _write_index(db, dump)
+        finally:
+            db.close()
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.remove(temporary)
 
 
 def cmd_trace_index(path: str, params: TraceParams) -> None:
     """Build the SQLite index of a dump: ./bb trace index DUMP [--output DB] [--binary EXE]."""
+    output = params.output or os.path.splitext(path)[0] + ".sqlite"
+    check_output_path(path, output)
     dump = read_dump(path)
     load_symbols(dump, params.binary)
     load_fiber_names(dump)
-    output = params.output or os.path.splitext(path)[0] + ".sqlite"
     build_index(dump, output)
     log.info(
         "wrote %s: %d records; next: ./bb trace schema %s",

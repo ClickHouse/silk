@@ -695,7 +695,7 @@ static void printJson(const LatencyHistogram & latencies, const ClientConfig & c
 /**
  * Server entry point.
  */
-static void runServer(int argc, char ** argv)
+static int runServer(int argc, char ** argv)
 {
     ServerConfig cfg;
     bool verbose = false;
@@ -728,7 +728,7 @@ static void runServer(int argc, char ** argv)
         if (result.count("help"))
         {
             std::cout << cli.help() << "\n";
-            return;
+            return 0;
         }
         cfg.delayNs = parseDuration(delayStr);
         if (verbose)
@@ -748,7 +748,7 @@ static void runServer(int argc, char ** argv)
     silk::FiberScheduler::Options options{.enableProfiler = cfg.printCounters};
     if (traceSlots)
     {
-        options.traceBufferSlots = traceSlots;
+        options.traceSchedulerSlots = traceSlots;
     }
     silk::FiberScheduler::initialize(&options);
     if (!traceGroups.empty())
@@ -777,13 +777,15 @@ static void runServer(int argc, char ** argv)
         printf("}\n");
     }
 
+    int r = 0;
     if (!traceOut.empty())
     {
-        writeTraceDump(traceOut.c_str());
+        r = writeTraceDump(traceOut.c_str());
     }
 
     silk::FiberScheduler::destroy();
     silk::destroy();
+    return r ? 1 : 0;
 }
 
 /**
@@ -891,7 +893,7 @@ int main(int argc, char ** argv)
     const char * subcmd = argv[1];
     if (strcmp(subcmd, "server") == 0)
     {
-        runServer(argc - 1, argv + 1);
+        return runServer(argc - 1, argv + 1);
     }
     else if (strcmp(subcmd, "client") == 0)
     {

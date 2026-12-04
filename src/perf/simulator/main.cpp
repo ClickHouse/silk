@@ -147,12 +147,13 @@ int main(int argc, char ** argv)
 
     printf("}\n");
 
+    int r = 0;
     if (!traceOut.empty())
     {
-        writeTraceDump(traceOut.c_str());
+        r = writeTraceDump(traceOut.c_str());
     }
 
     silk::FiberScheduler::destroy();
     silk::destroy();
-    return 0;
+    return r ? 1 : 0;
 }

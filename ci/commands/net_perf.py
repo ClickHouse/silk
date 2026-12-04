@@ -178,3 +178,10 @@ def cmd_net_perf(preset: str, engine: NetPerfEngine, params: NetPerfParams) -> N
             server_stdout, _ = server.communicate()
             if params.print_counters:
                 print_server_counters(server_stdout)
+            if params.trace_out and server.returncode:
+                log.error(
+                    "the server could not write the trace to %s: r=%d",
+                    params.trace_out,
+                    server.returncode,
+                )
+                sys.exit(1)

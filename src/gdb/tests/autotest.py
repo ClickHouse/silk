@@ -15,6 +15,7 @@ Exits GDB with code 0 on success, 1 on any failure.
 import gdb
 import os
 import re
+import struct
 
 # GDB Python scripts share a single interpreter namespace.  _fiber_val is
 # defined by fiber.py; its absence means fiber.py was not sourced first.
@@ -193,7 +194,7 @@ def _run_tests():
         "must be an integer" in out, "fiber-dump-counters: rejects a non-integer cpu"
     )
 
-    # ── fiber-dump-trace / fiber-trace-save / fiber-trace-groups ─────────────────
+    # --- fiber-dump-trace / fiber-trace-save / fiber-trace-groups ---------------
 
     if not bool(gdb.parse_and_eval("gdbTestTraceProbes")):
         # Built with bb configure --no-trace: the scheduler emits no events to read.
@@ -201,13 +202,24 @@ def _run_tests():
         return
 
     out = gdb.execute("fiber-dump-trace --last 2000", to_string=True)
-    creates = re.findall(r"FiberCreate\s+fiber=(\S+)", out)
+    creates = re.findall(r"FiberCreate\s+fiber=(\d+:\d+(?:/c\d+)?)", out)
     _check(
         len(creates) >= N_WAITERS + N_SLEEPERS + 2,
         f"fiber-dump-trace: FiberCreate for every started fiber, got {len(creates)}",
         dump=out,
     )
     _check("FiberRun" in out and "FiberSwitchOut" in out, "fiber-dump-trace: runs and switch-outs", dump=out)
+    callbacks = re.findall(r"FiberSwitchOut\s+fiber=\S+\s+callback=(\S+)", out)
+    _check(
+        callbacks and not any(callback.startswith("0x") for callback in callbacks),
+        f"fiber-dump-trace: suspend callbacks print as symbols, got {callbacks[:3]}",
+        dump=out,
+    )
+    _check(
+        re.search(r"FiberCreate\s+fiber=\d+:\d+\(\S+\)\s+entry=[^0\s]", out) is not None,
+        "fiber-dump-trace: fibers print with their entry function name",
+        dump=out,
+    )
 
     if creates:
         out = gdb.execute(f"fiber-dump-trace --fiber {creates[0]}", to_string=True)
@@ -223,10 +235,34 @@ def _run_tests():
 
     path = "build/tmp/gdb-test.trace"
     os.makedirs(os.path.dirname(path), exist_ok=True)
+    cutoffs = []
+    state = gdb.parse_and_eval("silk::Tracer::state")
+    for index in range(int(state["bufferCount"])):
+        buffer = state["buffers"][index]
+        capacity = int(buffer["slotMask"]) + 1
+        write_index = int(_atomic_load(buffer["writeIndex"]))
+        claim_index = int(_atomic_load(buffer["claimIndex"]))
+        cutoffs.append(max(0, max(write_index, claim_index) - capacity))
     out = gdb.execute(f"fiber-trace-save {path}", to_string=True)
     with open(path, "rb") as dump:
-        magic = dump.read(8)
-    _check(magic == b"SILKTRC\0", "fiber-trace-save: writes a dump", dump=out)
+        saved = dump.read()
+    _check(saved[:8] == b"SILKTRC\0", "fiber-trace-save: writes a dump", dump=out)
+    (anchor,) = struct.unpack_from("<Q", saved, 72)
+    _check(anchor != 0, "fiber-trace-save: writes the Tracer::dump anchor address", dump=out)
+    schema_end = saved.index(b"\nend\n", 80) + len(b"\nend\n")
+    _check(b"\nmask " in saved[80:schema_end], "fiber-trace-save: writes the group mask history", dump=out)
+    footers = []
+    offset = schema_end
+    for _ in cutoffs:
+        slots = struct.unpack_from("<Q", saved, offset + 8)[0]
+        offset += 40 + slots * 32
+        footers.append(struct.unpack_from("<Q", saved, offset)[0])
+        offset += 8
+    _check(
+        offset == len(saved) and all(footer >= cutoff for footer, cutoff in zip(footers, cutoffs)),
+        f"fiber-trace-save: every ring footer cuts the claimed slots ({footers[:4]} >= {cutoffs[:4]})",
+        dump=out,
+    )
 
     out = gdb.execute("fiber-trace-groups", to_string=True)
     _check("0xffffffffffffffff" in out, "fiber-trace-groups: shows the mask", dump=out)
