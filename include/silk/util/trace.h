@@ -165,13 +165,25 @@ struct TraceClockAnchor
     uint64_t realtimeNs = 0;
 };
 
-/** One change of the enabled group mask, kept so the readout knows which groups covered which time. */
+/** What a TraceMaskChange records. */
+enum class TraceChangeKind : uint8_t
+{
+    GROUPS,
+    EVENT_ON,
+    EVENT_OFF,
+};
+
+/** One change of what is recorded, kept so the readout knows which events covered which time. */
 struct TraceMaskChange
 {
     /** TSC cycles of the change. */
     uint64_t cycles = 0;
-    /** Group mask from then on. */
+    /** Group mask from then on; the unchanged mask for an event switch. */
     uint64_t groupMask = 0;
+    /** Event id of an EVENT_ON or EVENT_OFF change. */
+    uint16_t eventId = 0;
+    /** A group mask change, or the switch of one event. */
+    TraceChangeKind kind = TraceChangeKind::GROUPS;
 };
 
 /** Called with the address and size of a ring mapping after it is mapped and before it is unmapped. */
@@ -180,7 +192,7 @@ using TraceMemoryCallback = void(void * address, size_t size) noexcept;
 /** Global tracer state. */
 struct TraceState
 {
-    /** Group mask changes kept for the dump; older changes are dropped. */
+    /** Group mask changes and event switches kept for the dump; older changes are dropped. */
     static constexpr uint32_t MASK_HISTORY_SIZE = 64;
 
     /** Read-mostly line polled by every probe. */
@@ -220,9 +232,9 @@ struct TraceState
         SpinLock providerLock;
         /** Registered providers, newest first; readers traverse it without the lock. */
         std::atomic<TraceProvider *> providers{};
-        /** The last MASK_HISTORY_SIZE mask changes, a ring indexed by maskChangeCount. */
+        /** The last MASK_HISTORY_SIZE changes, a ring indexed by maskChangeCount. */
         TraceMaskChange maskHistory[MASK_HISTORY_SIZE];
-        /** Mask changes since initialize. */
+        /** Changes since initialize. */
         uint32_t maskChangeCount = 0;
         /** TSC cycles of the last Tracer::startCapture; zero when none. */
         uint64_t captureStartCycles = 0;
@@ -313,15 +325,17 @@ public:
 
     /**
      * Turn events on or off inside their enabled groups: a comma-separated list of event names, each "Event" or
-     * "Provider.Event", or "all". Every event starts on. EINVAL names an unknown event.
+     * "Provider.Event", or "all". Every event starts on; the switches are process-wide and outlive destroy. The
+     * tracer's own ThreadAttach is always recorded. EINVAL names an unknown event, and then nothing changes.
      */
     static int setEvents(std::string_view names, bool enabled, Error * error) noexcept;
 
     /**
      * Add a provider's schema to the dump and its group names to parseGroups. Callable at any time, before or
      * after initialize; registering a provider again does nothing. EINVAL when its idBase is not a page start, its
-     * events overflow the page, or a group bit is out of range; EEXIST when its page, a group bit or a group name
-     * is taken. Pages 0x0000 and 0xF000 belong to silk.
+     * events overflow the page, a group bit is out of range (an application uses bits FIRST_APPLICATION_GROUP to 63)
+     * or it declares a group twice; EEXIST when its page, a group bit or a group name is taken. Pages 0x0000 and
+     * 0xF000 and group bits below FIRST_APPLICATION_GROUP belong to silk.
      */
     static int registerProvider(TraceProvider * provider, Error * error) noexcept;
 
@@ -363,8 +377,17 @@ private:
     /** Make the calling thread the owner of buffer and write its ThreadAttach record. */
     static void bindBuffer(TraceBuffer * buffer, TraceThreadKind kind, uint16_t processorNumber) noexcept;
 
-    /** Store the new mask and add it to the history. */
-    static void changeGroups(uint64_t groupMask, bool startsCapture) noexcept;
+    /** Set the mask to (mask & ~clearMask) | setMask atomically with its history entry. */
+    static void changeGroups(uint64_t setMask, uint64_t clearMask, bool startsCapture) noexcept;
+
+    /** Add an entry to the history; providerLock is held. */
+    static void recordChange(uint64_t cycles, uint64_t groupMask, TraceChangeKind kind, uint16_t eventId) noexcept;
+
+    /**
+     * Find the events of one name of a setEvents list, and with apply switch them and record each switch that
+     * changes an event; providerLock is held. Return false when the name matches no event.
+     */
+    static bool switchEvents(std::string_view name, bool enabled, bool apply, uint64_t cycles) noexcept;
 
     /** Sample the TSC and the two clocks. */
     static void sampleClockAnchor(TraceClockAnchor * anchor) noexcept;

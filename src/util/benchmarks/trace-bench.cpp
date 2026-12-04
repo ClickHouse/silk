@@ -34,11 +34,14 @@ public:
 void TraceBenchFixture::SetUp(benchmark::State & state)
 {
     Tracer::Options options;
+    options.externalSlots = 32 * 1024;
     options.externalBuffers = 1;
     options.groups = state.range(0) ? TraceBench::Small::GROUP_MASK : 0;
     Error error;
     int r = Tracer::initialize(options, &error);
     SILK_ASSERT(!r, "could not initialize the tracer: r=%d", r);
+    r = Tracer::registerProvider(&TraceBench::provider, &error);
+    SILK_ASSERT(!r, "could not register the bench provider: r=%d", r);
 }
 
 void TraceBenchFixture::TearDown(benchmark::State & state)
@@ -67,6 +70,24 @@ BENCHMARK_DEFINE_F(TraceBenchFixture, Probe)(benchmark::State & state)
     }
 }
 BENCHMARK_REGISTER_F(TraceBenchFixture, Probe)->ArgName("enabled")->Arg(0)->Arg(1);
+
+BENCHMARK_DEFINE_F(TraceBenchFixture, ProbeEventOff)(benchmark::State & state)
+{
+    Error error;
+    int r = Tracer::setEvents("TraceBench.Small", false, &error);
+    SILK_ASSERT(!r, "could not turn the event off: r=%d", r);
+
+    uint64_t value = 0;
+    for (auto _ : state)
+    {
+        SILK_TRACE(TraceBench, Small, value, 1, 2, TraceBenchKind::SECOND);
+        benchmark::DoNotOptimize(++value);
+    }
+
+    r = Tracer::setEvents("TraceBench.Small", true, &error);
+    SILK_ASSERT(!r, "could not turn the event on: r=%d", r);
+}
+BENCHMARK_REGISTER_F(TraceBenchFixture, ProbeEventOff)->ArgName("enabled")->Arg(1);
 
 BENCHMARK_DEFINE_F(TraceBenchFixture, ProbeAtKnownCycles)(benchmark::State & state)
 {

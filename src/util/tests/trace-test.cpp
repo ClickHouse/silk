@@ -43,6 +43,13 @@ SILK_TRACE_DECLARE_PROVIDER(TraceTest, 0x1000, TRACE_TEST_GROUPS, TRACE_TEST_EVE
 #define TRACE_CLASH_EVENTS(x) x(Clash, GAMMA, (), ())
 SILK_TRACE_DECLARE_PROVIDER(TraceClash, 0x1000, TRACE_CLASH_GROUPS, TRACE_CLASH_EVENTS)
 SILK_TRACE_DECLARE_PROVIDER(TraceMisaligned, 0x1800, TRACE_CLASH_GROUPS, TRACE_CLASH_EVENTS)
+// An application provider on a silk group bit, and one that declares a group twice.
+#define TRACE_LOW_BIT_GROUPS(x) x(LOWBIT, 7)
+#define TRACE_LOW_BIT_EVENTS(x) x(LowBit, LOWBIT, (), ())
+SILK_TRACE_DECLARE_PROVIDER(TraceLowBit, 0x5000, TRACE_LOW_BIT_GROUPS, TRACE_LOW_BIT_EVENTS)
+#define TRACE_TWICE_GROUPS(x) x(TWICE, 50) x(twice, 51)
+#define TRACE_TWICE_EVENTS(x) x(Twice, TWICE, (), ()) x(TwiceAgain, twice, (), ())
+SILK_TRACE_DECLARE_PROVIDER(TraceTwice, 0x6000, TRACE_TWICE_GROUPS, TRACE_TWICE_EVENTS)
 #define TRACE_NAME_CLASH_GROUPS(x) x(alpha, 43)
 #define TRACE_NAME_CLASH_EVENTS(x) x(NameClash, alpha, (), ())
 SILK_TRACE_DECLARE_PROVIDER(TraceNameClash, 0x4000, TRACE_NAME_CLASH_GROUPS, TRACE_NAME_CLASH_EVENTS)
@@ -268,6 +275,16 @@ TEST_F(TraceTestFixture, SnapshotWhileWriting)
                 {
                     started.store(true, std::memory_order_release);
                 }
+
+                // Alternate bursts that overwrite the ring during a copy with paced stretches that a copy keeps,
+                // so the checks below see retained records even where a sanitizer slows the dump.
+                if ((sequence / 512) % 2)
+                {
+                    for (uint32_t k = 0; k < 256; ++k)
+                    {
+                        cpuPause();
+                    }
+                }
             }
         });
 
@@ -276,12 +293,17 @@ TEST_F(TraceTestFixture, SnapshotWhileWriting)
         cpuPause();
     }
 
+    uint64_t wideRecords = 0;
     for (uint32_t i = 0; i < 200; ++i)
     {
         TestDump result = dump();
         const TestBuffer * buffer = findThreadBuffer(result, writerThreadId);
         ASSERT_TRUE(buffer);
         ASSERT_EQ(buffer->badRecords, 0u);
+        for (const TestRecord & record : buffer->records)
+        {
+            wideRecords += record.eventId == TraceTest::Wide::ID;
+        }
         uint64_t previousSequence = UINT64_MAX;
         for (const TestRecord & record : buffer->records)
         {
@@ -305,6 +327,9 @@ TEST_F(TraceTestFixture, SnapshotWhileWriting)
 
     stop.store(true, std::memory_order_relaxed);
     writer.join();
+
+    // The checks above ran on retained two-slot records, not on empty copies.
+    ASSERT_GT(wideRecords, 200u);
 }
 
 TEST_F(TraceTestFixture, RegisterProviderRejectsATakenPage)
@@ -322,6 +347,14 @@ TEST_F(TraceTestFixture, RegisterProviderRejectsATakenPage)
     Error nameError;
     r = Tracer::registerProvider(&TraceNameClash::provider, &nameError);
     ASSERT_EQ(r, EEXIST);
+
+    Error lowBitError;
+    r = Tracer::registerProvider(&TraceLowBit::provider, &lowBitError);
+    ASSERT_EQ(r, EINVAL);
+
+    Error twiceError;
+    r = Tracer::registerProvider(&TraceTwice::provider, &twiceError);
+    ASSERT_EQ(r, EINVAL);
 
     // Registering the same provider again does nothing.
     r = Tracer::registerProvider(&TraceTest::provider, &error);
@@ -437,6 +470,43 @@ TEST_F(TraceTestFixture, ExternalThreadExitsAfterDestroy)
     ASSERT_EQ(buffer->records.back().lanes[1], 3u);
 }
 
+TEST_F(TraceTestFixture, StaleBindingExitsWithoutTouchingTheNewPool)
+{
+#if defined(SILK_TRACE_DISABLED)
+    GTEST_SKIP() << "trace probes are compiled out";
+#endif
+    start(64, 2, ALL_TEST_GROUPS);
+
+    // The thread binds a ring of the first pool and exits after destroy and a new initialize, still holding
+    // that binding: its exit must not return the freed ring to the new pool.
+    std::atomic<int> step{};
+    std::thread thread(
+        [&]
+        {
+            SILK_TRACE(TraceTest, Sequence, 1);
+            step.store(1, std::memory_order_release);
+            while (step.load(std::memory_order_acquire) != 2)
+            {
+                cpuPause();
+            }
+        });
+
+    while (step.load(std::memory_order_acquire) != 1)
+    {
+        cpuPause();
+    }
+    Tracer::destroy();
+    start(64, 1, ALL_TEST_GROUPS);
+    step.store(2, std::memory_order_release);
+    thread.join();
+
+    // The new pool has exactly one ring: this thread takes it, the next thread finds none.
+    SILK_TRACE(TraceTest, Sequence, 2);
+    std::thread other([] { SILK_TRACE(TraceTest, Sequence, 3); });
+    other.join();
+    ASSERT_EQ(Tracer::getMissingBufferCount(), 1u);
+}
+
 TEST_F(TraceTestFixture, TurnsSingleEventsOff)
 {
 #if defined(SILK_TRACE_DISABLED)
@@ -455,11 +525,24 @@ TEST_F(TraceTestFixture, TurnsSingleEventsOff)
     ASSERT_EQ(r, 0);
     SILK_TRACE(TraceTest, Sequence, 2);
 
+    // A list with an unknown name changes nothing; the tracer's ThreadAttach cannot be switched off.
     Error unknownError;
-    r = Tracer::setEvents("NoSuchEvent", false, &unknownError);
+    r = Tracer::setEvents("Sequence,NoSuchEvent", false, &unknownError);
+    ASSERT_EQ(r, EINVAL);
+    ASSERT_TRUE(TraceTest::Sequence::isEventEnabled());
+    Error attachError;
+    r = Tracer::setEvents("Trace.ThreadAttach", false, &attachError);
     ASSERT_EQ(r, EINVAL);
 
+    // Switching an event that is already in that state records nothing.
+    r = Tracer::setEvents("Small", false, &error);
+    ASSERT_EQ(r, 0);
+    r = Tracer::setEvents("Small", false, &error);
+    ASSERT_EQ(r, 0);
+
     TestDump result = dump();
+    r = Tracer::setEvents("all", true, &error);
+    ASSERT_EQ(r, 0);
     const TestBuffer * buffer = findThreadBuffer(result, getThreadId());
     ASSERT_TRUE(buffer);
 
@@ -468,6 +551,27 @@ TEST_F(TraceTestFixture, TurnsSingleEventsOff)
     ASSERT_EQ(buffer->records[1].eventId, TraceTest::Small::ID);
     ASSERT_EQ(buffer->records[2].eventId, TraceTest::Sequence::ID);
     ASSERT_EQ(buffer->records[2].lanes[1], 2u);
+
+    // One history entry per event whose switch changed: list order, then declaration order for all.
+    std::vector<std::pair<unsigned, unsigned>> switches;
+    for (size_t position = 0; (position = result.schema.find("\nswitch ", position)) != std::string::npos; ++position)
+    {
+        unsigned long long cycles;
+        unsigned eventId;
+        unsigned enabled;
+        ASSERT_EQ(sscanf(result.schema.c_str() + position, "\nswitch %llu %u %u", &cycles, &eventId, &enabled), 3);
+        switches.emplace_back(eventId, enabled);
+    }
+    std::vector<std::pair<unsigned, unsigned>> expected = {
+        {TraceTest::Sequence::ID, 0},
+        {TraceTest::Empty::ID, 0},
+        {TraceTest::Empty::ID, 1},
+        {TraceTest::Sequence::ID, 1},
+        {TraceTest::Small::ID, 0},
+    };
+    ASSERT_EQ(switches, expected);
+    ASSERT_NE(result.schema.find("\ndisabled " + std::to_string(TraceTest::Small::ID) + "\n"), std::string::npos);
+    ASSERT_EQ(result.schema.find("\ndisabled " + std::to_string(TraceTest::Sequence::ID) + "\n"), std::string::npos);
 }
 
 TEST_F(TraceTestFixture, DumpsTheMaskHistoryAndTheCapture)

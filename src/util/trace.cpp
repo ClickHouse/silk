@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <new>
 
 #include <fcntl.h>
@@ -219,6 +220,14 @@ static void writeDumpSchema(TraceDumpStream * stream, const TraceProvider * prov
             }
             writeDumpText(stream, "\n");
         }
+
+        // Read without the lock: the history taken after the schemas records every switch that this read can miss.
+        if ((provider->disabledEvents[i / 64].load(std::memory_order_relaxed) >> (i % 64)) & 1)
+        {
+            writeDumpText(stream, "disabled");
+            writeDumpNumber(stream, event.id);
+            writeDumpText(stream, "\n");
+        }
     }
 }
 
@@ -337,7 +346,7 @@ int Tracer::initialize(const Options & options, Error * error) noexcept
     int r = registerProvider(&Trace::provider, error);
     SILK_ASSERT(!r, "could not register the tracer's own events: r=%d", r);
 
-    changeGroups(options.groups, false);
+    changeGroups(options.groups, UINT64_MAX, false);
     return 0;
 }
 
@@ -345,59 +354,76 @@ void Tracer::destroy() noexcept
 {
     state.groupMask.store(0, std::memory_order_relaxed);
 
-    std::lock_guard lock(state.poolLock);
-    if (!state.buffers)
+    // Retire the pool under the lock: a thread returning its buffer either finished before, or sees the new
+    // generation. The callbacks and the unmapping run after the lock is released.
+    TraceBuffer * buffers = nullptr;
+    uint32_t count = 0;
+    TraceMemoryCallback * accountUnmapped = nullptr;
     {
-        return;
+        std::lock_guard lock(state.poolLock);
+        if (!state.buffers)
+        {
+            return;
+        }
+
+        state.generation.fetch_add(1, std::memory_order_relaxed);
+        buffers = std::exchange(state.buffers, nullptr);
+        count = std::exchange(state.bufferCount, 0);
+        accountUnmapped = state.accountUnmapped;
+        state.freeBuffers = nullptr;
     }
 
-    // Under the pool lock: a thread returning its buffer either finished before, or sees the new generation.
-    state.generation.fetch_add(1, std::memory_order_relaxed);
-    unmapBuffers(state.buffers, state.bufferCount, state.accountUnmapped);
-    delete[] std::exchange(state.buffers, nullptr);
-    state.bufferCount = 0;
-    state.freeBuffers = nullptr;
+    unmapBuffers(buffers, count, accountUnmapped);
+    delete[] buffers;
 }
 
 void Tracer::setGroups(uint64_t groupMask) noexcept
 {
-    changeGroups(groupMask, false);
+    changeGroups(groupMask, UINT64_MAX, false);
 }
 
 void Tracer::enableGroups(uint64_t groupMask) noexcept
 {
-    changeGroups(getGroups() | groupMask, false);
+    changeGroups(groupMask, 0, false);
 }
 
 void Tracer::disableGroups(uint64_t groupMask) noexcept
 {
-    changeGroups(getGroups() & ~groupMask, false);
+    changeGroups(0, groupMask, false);
 }
 
 void Tracer::startCapture(uint64_t groupMask) noexcept
 {
-    changeGroups(groupMask, true);
+    changeGroups(groupMask, UINT64_MAX, true);
 }
 
 void Tracer::stopCapture() noexcept
 {
-    changeGroups(0, false);
+    changeGroups(0, UINT64_MAX, false);
 }
 
-void Tracer::changeGroups(uint64_t groupMask, bool startsCapture) noexcept
+void Tracer::changeGroups(uint64_t setMask, uint64_t clearMask, bool startsCapture) noexcept
 {
     std::lock_guard lock(state.providerLock);
+    uint64_t groupMask = (state.groupMask.load(std::memory_order_relaxed) & ~clearMask) | setMask;
     uint64_t cycles = Tsc::getCycles();
     if (startsCapture)
     {
         state.captureStartCycles = cycles;
     }
 
+    recordChange(cycles, groupMask, TraceChangeKind::GROUPS, 0);
+    state.groupMask.store(groupMask, std::memory_order_relaxed);
+}
+
+void Tracer::recordChange(uint64_t cycles, uint64_t groupMask, TraceChangeKind kind, uint16_t eventId) noexcept
+{
     TraceMaskChange & change = state.maskHistory[state.maskChangeCount % TraceState::MASK_HISTORY_SIZE];
     change.cycles = cycles;
     change.groupMask = groupMask;
+    change.eventId = eventId;
+    change.kind = kind;
     ++state.maskChangeCount;
-    state.groupMask.store(groupMask, std::memory_order_relaxed);
 }
 
 static bool isNameEqual(const char * name, std::string_view other) noexcept
@@ -463,58 +489,83 @@ int Tracer::parseGroups(std::string_view names, uint64_t * groupMask, Error * er
     return 0;
 }
 
-int Tracer::setEvents(std::string_view names, bool enabled, Error * error) noexcept
+bool Tracer::switchEvents(std::string_view name, bool enabled, bool apply, uint64_t cycles) noexcept
 {
-    while (!names.empty())
+    std::string_view providerName;
+    std::string_view eventName = name;
+    size_t dot = name.find('.');
+    if (dot != std::string_view::npos)
     {
-        size_t comma = names.find(',');
-        std::string_view name = names.substr(0, comma);
-        names = comma == std::string_view::npos ? std::string_view() : names.substr(comma + 1);
-        if (name.empty())
+        providerName = name.substr(0, dot);
+        eventName = name.substr(dot + 1);
+    }
+
+    bool found = false;
+    for (TraceProvider * provider = state.providers.load(std::memory_order_relaxed); provider; provider = provider->next)
+    {
+        // The tracer's own ThreadAttach marks buffer owners and is always recorded.
+        if (provider == &Trace::provider || (!providerName.empty() && !isNameEqual(provider->name, providerName)))
         {
             continue;
         }
 
-        std::string_view providerName;
-        std::string_view eventName = name;
-        size_t dot = name.find('.');
-        if (dot != std::string_view::npos)
+        for (uint32_t i = 0; i < provider->eventCount; ++i)
         {
-            providerName = name.substr(0, dot);
-            eventName = name.substr(dot + 1);
-        }
-
-        bool found = false;
-        for (TraceProvider * provider = state.providers.load(std::memory_order_acquire); provider; provider = provider->next)
-        {
-            if (!providerName.empty() && !isNameEqual(provider->name, providerName))
+            if (name != "all" && !isNameEqual(provider->events[i].name, eventName))
             {
                 continue;
             }
 
-            for (uint32_t i = 0; i < provider->eventCount; ++i)
+            found = true;
+            if (!apply)
             {
-                if (name != "all" && !isNameEqual(provider->events[i].name, eventName))
-                {
-                    continue;
-                }
+                continue;
+            }
 
-                uint64_t bit = uint64_t(1) << (i % 64);
-                if (enabled)
-                {
-                    provider->disabledEvents[i / 64].fetch_and(~bit, std::memory_order_relaxed);
-                }
-                else
-                {
-                    provider->disabledEvents[i / 64].fetch_or(bit, std::memory_order_relaxed);
-                }
-                found = true;
+            uint64_t bit = uint64_t(1) << (i % 64);
+            uint64_t previous = enabled ? provider->disabledEvents[i / 64].fetch_and(~bit, std::memory_order_relaxed)
+                                        : provider->disabledEvents[i / 64].fetch_or(bit, std::memory_order_relaxed);
+            if (bool(previous & bit) == enabled)
+            {
+                recordChange(
+                    cycles,
+                    state.groupMask.load(std::memory_order_relaxed),
+                    enabled ? TraceChangeKind::EVENT_ON : TraceChangeKind::EVENT_OFF,
+                    provider->events[i].id);
             }
         }
+    }
+    return found;
+}
 
-        SILK_CHECK_BOOL(found, EINVAL, error, "could not find trace event '%.*s'", int(name.size()), name.data());
+int Tracer::setEvents(std::string_view names, bool enabled, Error * error) noexcept
+{
+    std::lock_guard lock(state.providerLock);
+
+    // Check every name first, so a bad list changes nothing.
+    for (std::string_view rest = names; !rest.empty();)
+    {
+        size_t comma = rest.find(',');
+        std::string_view name = rest.substr(0, comma);
+        rest = comma == std::string_view::npos ? std::string_view() : rest.substr(comma + 1);
+        if (!name.empty())
+        {
+            SILK_CHECK_BOOL(
+                switchEvents(name, enabled, false, 0), EINVAL, error, "could not find trace event '%.*s'", int(name.size()), name.data());
+        }
     }
 
+    uint64_t cycles = Tsc::getCycles();
+    for (std::string_view rest = names; !rest.empty();)
+    {
+        size_t comma = rest.find(',');
+        std::string_view name = rest.substr(0, comma);
+        rest = comma == std::string_view::npos ? std::string_view() : rest.substr(comma + 1);
+        if (!name.empty())
+        {
+            switchEvents(name, enabled, true, cycles);
+        }
+    }
     return 0;
 }
 
@@ -548,15 +599,28 @@ int Tracer::registerProvider(TraceProvider * provider, Error * error) noexcept
         provider->name,
         page);
 
+    bool silkProvider = page == SCHEDULER_PAGE || page == TRACER_PAGE;
     for (uint32_t i = 0; i < provider->groupCount; ++i)
     {
+        uint8_t bit = provider->groups[i].bit;
         SILK_CHECK_BOOL(
-            provider->groups[i].bit < 64,
+            bit < 64 && (silkProvider || bit >= FIRST_APPLICATION_GROUP),
             EINVAL,
             error,
             "could not register trace provider %s: group bit %u is out of range",
             provider->name,
-            provider->groups[i].bit);
+            bit);
+
+        for (uint32_t j = 0; j < i; ++j)
+        {
+            SILK_CHECK_BOOL(
+                bit != provider->groups[j].bit && !isNameEqual(provider->groups[i].name, provider->groups[j].name),
+                EINVAL,
+                error,
+                "could not register trace provider %s: group %s is declared twice",
+                provider->name,
+                provider->groups[i].name);
+        }
     }
 
     for (TraceProvider * other = head; other; other = other->next)
@@ -743,16 +807,11 @@ int Tracer::dump(int fd, Error * error) noexcept
     TraceMaskChange masks[TraceState::MASK_HISTORY_SIZE];
     uint32_t maskCount = 0;
     uint64_t captureStartCycles = 0;
+    uint64_t snapshotCycles = 0;
     {
         std::lock_guard lock(state.providerLock);
         header.tscFrequency = state.tscFrequency;
         header.initializeAnchor = state.initializeAnchor;
-        uint32_t first = state.maskChangeCount > TraceState::MASK_HISTORY_SIZE ? state.maskChangeCount - TraceState::MASK_HISTORY_SIZE : 0;
-        for (uint32_t i = first; i < state.maskChangeCount; ++i)
-        {
-            masks[maskCount++] = state.maskHistory[i % TraceState::MASK_HISTORY_SIZE];
-        }
-        captureStartCycles = state.captureStartCycles;
     }
 
     header.bufferCount = state.bufferCount;
@@ -769,13 +828,41 @@ int Tracer::dump(int fd, Error * error) noexcept
     {
         writeDumpSchema(&stream, provider);
     }
+
+    // The history after the schemas, so it covers every event switch the schemas show.
+    {
+        std::lock_guard lock(state.providerLock);
+        snapshotCycles = Tsc::getCycles();
+        uint32_t first = state.maskChangeCount > TraceState::MASK_HISTORY_SIZE ? state.maskChangeCount - TraceState::MASK_HISTORY_SIZE : 0;
+        for (uint32_t i = first; i < state.maskChangeCount; ++i)
+        {
+            masks[maskCount++] = state.maskHistory[i % TraceState::MASK_HISTORY_SIZE];
+        }
+        captureStartCycles = state.captureStartCycles;
+    }
+
     for (uint32_t i = 0; i < maskCount; ++i)
     {
-        writeDumpText(&stream, "mask");
-        writeDumpNumber(&stream, masks[i].cycles);
-        writeDumpNumber(&stream, masks[i].groupMask);
+        if (masks[i].kind != TraceChangeKind::GROUPS)
+        {
+            writeDumpText(&stream, "switch");
+            writeDumpNumber(&stream, masks[i].cycles);
+            writeDumpNumber(&stream, masks[i].eventId);
+            writeDumpNumber(&stream, uint32_t(masks[i].kind == TraceChangeKind::EVENT_ON));
+        }
+        else
+        {
+            writeDumpText(&stream, "mask");
+            writeDumpNumber(&stream, masks[i].cycles);
+            writeDumpNumber(&stream, masks[i].groupMask);
+        }
         writeDumpText(&stream, "\n");
     }
+
+    // Changes after this point are not in the history above; the readout treats the coverage after it as unknown.
+    writeDumpText(&stream, "snapshot");
+    writeDumpNumber(&stream, snapshotCycles);
+    writeDumpText(&stream, "\n");
     if (captureStartCycles)
     {
         writeDumpText(&stream, "capture");
@@ -789,16 +876,18 @@ int Tracer::dump(int fd, Error * error) noexcept
         TraceBuffer * buffer = &state.buffers[i];
         uint64_t capacity = buffer->slotMask + 1;
 
+        // The owner and the end of its records together: a new owner binds under the same lock.
         TraceFileBuffer bufferHeader;
+        uint64_t endIndex = 0;
         {
             std::lock_guard lock(state.poolLock);
             bufferHeader.ownerStartIndex = buffer->ownerStartIndex;
             bufferHeader.threadId = buffer->threadId;
             bufferHeader.processorNumber = buffer->processorNumber;
             bufferHeader.threadKind = uint8_t(buffer->threadKind);
+            endIndex = buffer->writeIndex.load(std::memory_order_acquire);
         }
 
-        uint64_t endIndex = buffer->writeIndex.load(std::memory_order_acquire);
         bufferHeader.firstIndex = endIndex > capacity ? endIndex - capacity : 0;
         bufferHeader.slotCount = endIndex - bufferHeader.firstIndex;
         bufferHeader.capacity = capacity;
