@@ -98,7 +98,7 @@ enum class ProfileEventKind : uint8_t
     SUSPEND_WAIT = 2, // suspended -> enqueueReady: blocked-on-condition latency
     IO_WAIT = 3, // enqueueIo -> handleCompletion: full IO latency
     SQ_WAIT = 4, // enqueueIo -> io_uring_submit: SQE pending in silk's SQ ring before flush to kernel
-    SUBMIT_IO = 5, // io_uring_submit syscall cost
+    SUBMIT_IO = 5, // io_uring_submit syscall cost, scheduler threads only
     CQ_WAIT = 6, // wall-clock gap between consecutive non-empty CQ drains on a ring
     MAX
 };
