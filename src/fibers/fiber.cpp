@@ -307,14 +307,6 @@ bool Fiber::tryChangeStateToSuspended() noexcept
 
 bool Fiber::tryChangeStateToReady() noexcept
 {
-    // Read before the transition: once READY, the fiber may run, finish and be reused on another CPU.
-    bool traced = SILK_TRACE_IS_ENABLED(Scheduler, FiberWakeWhileSuspending);
-    FiberId tracedFiberId{};
-    if (traced) [[unlikely]]
-    {
-        tracedFiberId = fiberId;
-    }
-
     FiberState currentState = state.load(std::memory_order_acquire);
     for (;;)
     {
@@ -326,19 +318,30 @@ bool Fiber::tryChangeStateToReady() noexcept
                     return true;
                 }
                 break;
-            case FiberState::SUSPEND_REQUESTED:
+            case FiberState::SUSPEND_REQUESTED: {
+                // The waker of the enqueue runFiber does after the callback; its id and time are taken before the
+                // transition, because once READY the fiber may run, finish and be reused on another CPU.
+                bool traced = SILK_TRACE_IS_ENABLED(Scheduler, FiberWakeWhileSuspending);
+                FiberId tracedFiberId{};
+                uint64_t tracedCycles = 0;
+                if (traced) [[unlikely]]
+                {
+                    tracedFiberId = fiberId;
+                    tracedCycles = Tsc::getCycles();
+                }
+
                 // Fiber is mid-callback: cancel by transitioning directly to READY.
                 // runFiber will enqueue it after the callback returns.
                 if (state.compare_exchange_weak(currentState, FiberState::READY, std::memory_order_acq_rel, std::memory_order_acquire))
                 {
-                    // The waker of the enqueue runFiber does after the callback.
                     if (traced) [[unlikely]]
                     {
-                        SILK_TRACE_WRITE(Tsc::getCycles(), Scheduler, FiberWakeWhileSuspending, tracedFiberId);
+                        SILK_TRACE_WRITE(tracedCycles, Scheduler, FiberWakeWhileSuspending, tracedFiberId);
                     }
                     return false;
                 }
                 break;
+            }
             default:
                 SILK_FAIL("unexpected fiber state: %d", static_cast<int>(currentState));
         }
@@ -917,9 +920,16 @@ void FiberScheduler::initialize(const Options * userOptions) noexcept
         r = Tracer::initialize(traceOptions, &error);
         SILK_ASSERT(!r, "could not initialize the tracer: r=%d %s", r, error.format().data());
 
+        scheduler->tracerInitialized = true;
+    }
+
+    // Also without rings of its own: an application that initialized the tracer itself records the scheduler's
+    // events too, and its dumps must decode them.
+    if (Tracer::COMPILED)
+    {
+        Error error;
         r = Tracer::registerProvider(&Scheduler::provider, &error);
         SILK_ASSERT(!r, "could not register the scheduler trace provider: r=%d %s", r, error.format().data());
-        scheduler->tracerInitialized = true;
     }
 
     // From here on the active set is read from activeMask, never from
@@ -1729,7 +1739,7 @@ void FiberScheduler::sleep(uint64_t nanoseconds, SleepFuture * future) noexcept
     // Before the push: once queued, the sleep can expire before a later record.
     SILK_TRACE(Scheduler, SleepStart, future, nanoseconds);
     processor->sleepQueue.push(future);
-    Perf::getSimpleCounter(simpleCounters[SLEEP_ENQUEUED], future->processorNumber).increment();
+    Perf::getSimpleCounter(simpleCounters[SLEEP_ENQUEUED], processor->number).increment();
 
     processor->wakeThread();
 }
@@ -2009,10 +2019,12 @@ bool FiberScheduler::parkProcessor(ProcessorState * processor, uint64_t waitNs, 
     // the park goes indefinite; the first processor right of it is the timed poller.
     bool indefinitePark = false;
     bool standby = false;
-    uint16_t decidedWidth = kInvalidProcessorNumber;
+    bool widthRead = false;
+    uint16_t decidedWidth = 0;
     if (waitNs >= options.maxWaitNs && !processor->sqReady())
     {
         uint16_t prefixCount = scheduler->prefixCount.load(std::memory_order_relaxed);
+        widthRead = true;
         decidedWidth = prefixCount;
         if (!deadlineBounded && processor->prefixIndex > prefixCount)
         {
@@ -2059,7 +2071,7 @@ bool FiberScheduler::parkProcessor(ProcessorState * processor, uint64_t waitNs, 
             Park,
             waitNs,
             processor->prefixIndex,
-            decidedWidth != kInvalidProcessorNumber ? decidedWidth : scheduler->prefixCount.load(std::memory_order_relaxed),
+            widthRead ? decidedWidth : scheduler->prefixCount.load(std::memory_order_relaxed),
             indefinitePark ? TraceParkKind::INDEFINITE : (standby ? TraceParkKind::STANDBY : TraceParkKind::TIMED));
 
         parkExpired = processor->parkThread(waitNs, timer);
@@ -2638,17 +2650,26 @@ FiberScheduler::handleExpiredWaitersSlow(ProcessorState * processor, SleepFuture
     SILK_TRACE_AT(nowCycles, Scheduler, SleepExpire, processor->number, count);
 }
 
-// Record the end of a run: FiberStop with the result, or FiberSwitchOut with the suspend callback. The fiber
-// is still owned by the calling thread - a concurrent wake leaves a requested suspension for runFiber to finish.
-static void traceRunEnd(Fiber * fiber, uint64_t cycles) noexcept
+// Record the end of a run: FiberStop with the result, or FiberSwitchOut with the suspend callback, at
+// switchCycles, or at a fresh TSC read when the thread has no CpuTimer. The fiber is still owned by the calling
+// thread - a concurrent wake leaves a requested suspension for runFiber to finish.
+static void traceRunEnd(Fiber * fiber, uint64_t switchCycles) noexcept
 {
     if (fiber->state.load(std::memory_order_acquire) != FiberState::STOPPED)
     {
-        SILK_TRACE_AT(cycles, Scheduler, FiberSwitchOut, fiber->fiberId, reinterpret_cast<const void *>(fiber->suspendCallback));
+        if (SILK_TRACE_IS_ENABLED(Scheduler, FiberSwitchOut))
+        {
+            uint64_t cycles = switchCycles ? switchCycles : Tsc::getCycles();
+            SILK_TRACE_WRITE(cycles, Scheduler, FiberSwitchOut, fiber->fiberId, reinterpret_cast<const void *>(fiber->suspendCallback));
+        }
         return;
     }
 
-    SILK_TRACE_AT(cycles, Scheduler, FiberStop, fiber->fiberId, fiber->result);
+    if (SILK_TRACE_IS_ENABLED(Scheduler, FiberStop))
+    {
+        uint64_t cycles = switchCycles ? switchCycles : Tsc::getCycles();
+        SILK_TRACE_WRITE(cycles, Scheduler, FiberStop, fiber->fiberId, fiber->result);
+    }
 }
 
 void FiberScheduler::runFiber(Fiber * fiber, CpuTimer * timer) noexcept
@@ -2729,7 +2750,7 @@ void FiberScheduler::runFiber(Fiber * fiber, CpuTimer * timer) noexcept
     // The run ends here: the submit below is scheduler work, not the fiber's.
     if (Tracer::isEnabled(Scheduler::FiberStop::GROUP_MASK)) [[unlikely]]
     {
-        traceRunEnd(fiber, switchCycles ? switchCycles : Tsc::getCycles());
+        traceRunEnd(fiber, switchCycles);
     }
 
     // Submit any SQEs the fiber enqueued. On the per-CPU scheduler thread
