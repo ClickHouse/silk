@@ -307,6 +307,14 @@ bool Fiber::tryChangeStateToSuspended() noexcept
 
 bool Fiber::tryChangeStateToReady() noexcept
 {
+    // Read before the transition: once READY, the fiber may run, finish and be reused on another CPU.
+    bool traced = SILK_TRACE_IS_ENABLED(Scheduler, FiberWakeWhileSuspending);
+    FiberId tracedFiberId{};
+    if (traced) [[unlikely]]
+    {
+        tracedFiberId = fiberId;
+    }
+
     FiberState currentState = state.load(std::memory_order_acquire);
     for (;;)
     {
@@ -323,6 +331,11 @@ bool Fiber::tryChangeStateToReady() noexcept
                 // runFiber will enqueue it after the callback returns.
                 if (state.compare_exchange_weak(currentState, FiberState::READY, std::memory_order_acq_rel, std::memory_order_acquire))
                 {
+                    // The waker of the enqueue runFiber does after the callback.
+                    if (traced) [[unlikely]]
+                    {
+                        SILK_TRACE_WRITE(Tsc::getCycles(), Scheduler, FiberWakeWhileSuspending, tracedFiberId);
+                    }
                     return false;
                 }
                 break;
@@ -887,14 +900,18 @@ void FiberScheduler::initialize(const Options * userOptions) noexcept
 
     buildStealCandidates();
 
-    if (options.traceBufferSlots)
+    if (Tracer::COMPILED && options.traceSchedulerSlots)
     {
         Tracer::Options traceOptions;
-        traceOptions.bufferSlots = options.traceBufferSlots;
+        traceOptions.schedulerSlots = options.traceSchedulerSlots;
+        traceOptions.workerSlots = options.traceWorkerSlots;
+        traceOptions.externalSlots = options.traceExternalSlots;
         traceOptions.schedulerBuffers = scheduler->processorCount;
         traceOptions.workerBuffers = scheduler->schedulerThreadCount;
         traceOptions.externalBuffers = options.traceExternalBuffers;
         traceOptions.groups = options.traceGroups;
+        traceOptions.accountMapped = options.accountMemoryMapped;
+        traceOptions.accountUnmapped = options.accountMemoryUnmapped;
 
         Error error;
         r = Tracer::initialize(traceOptions, &error);
@@ -902,6 +919,7 @@ void FiberScheduler::initialize(const Options * userOptions) noexcept
 
         r = Tracer::registerProvider(&Scheduler::provider, &error);
         SILK_ASSERT(!r, "could not register the scheduler trace provider: r=%d %s", r, error.format().data());
+        scheduler->tracerInitialized = true;
     }
 
     // From here on the active set is read from activeMask, never from
@@ -1109,7 +1127,10 @@ void FiberScheduler::destroy() noexcept
         }
     }
 
-    Tracer::destroy();
+    if (scheduler->tracerInitialized)
+    {
+        Tracer::destroy();
+    }
 
     // Null the pointer: a thread that outlives the scheduler deletes its own proxy at exit.
     delete std::exchange(scheduler, nullptr);
@@ -1277,11 +1298,18 @@ FiberScheduler::ProcessorState * FiberScheduler::enqueueReady(ProcessorState * p
             uint16_t prefixCount = scheduler->prefixCount.load(std::memory_order_relaxed);
             ProcessorState * target = nullptr;
 
-            // Read and stamp before the enqueue publishes the fiber: another CPU may run and reuse it right
-            // after, and its FiberRun must not precede this FiberEnqueue.
-            FiberId fiberId = fiber->fiberId;
-            uint16_t home = fiber->processorNumber;
-            uint64_t enqueueCycles = Tracer::isEnabled(Scheduler::FiberEnqueue::GROUP_MASK) ? Tsc::getCycles() : 0;
+            // One trace decision for the enqueue; the fiber is read and stamped before the enqueue publishes it,
+            // because another CPU may run and reuse it right after, and its FiberRun must not precede the enqueue.
+            bool traced = SILK_TRACE_IS_ENABLED(Scheduler, FiberEnqueue);
+            FiberId fiberId{};
+            uint16_t home = kInvalidProcessorNumber;
+            uint64_t enqueueCycles = 0;
+            if (traced) [[unlikely]]
+            {
+                fiberId = fiber->fiberId;
+                home = fiber->processorNumber;
+                enqueueCycles = Tsc::getCycles();
+            }
 
             if (fiber->processorNumber != kInvalidProcessorNumber)
             {
@@ -1325,27 +1353,21 @@ FiberScheduler::ProcessorState * FiberScheduler::enqueueReady(ProcessorState * p
             if (target->readyQueue.enqueue(fiber))
             {
                 Perf::getSimpleCounter(simpleCounters[FIBER_ENQUEUED], processor->number).increment();
-                SILK_TRACE_AT(
-                    enqueueCycles ? enqueueCycles : Tsc::getCycles(),
-                    Scheduler,
-                    FiberEnqueue,
-                    fiberId,
-                    home,
-                    target->number,
-                    home == target->number ? TraceEnqueueKind::HOME : TraceEnqueueKind::MIGRATE);
+                if (traced) [[unlikely]]
+                {
+                    TraceEnqueueKind kind = home == target->number ? TraceEnqueueKind::HOME : TraceEnqueueKind::MIGRATE;
+                    SILK_TRACE_WRITE(enqueueCycles, Scheduler, FiberEnqueue, fiberId, home, target->number, kind);
+                }
                 return target;
             }
 
             // Ready queue full: fall back to the worker thread pool.
             Perf::getSimpleCounter(simpleCounters[READY_QUEUE_FULL], processor->number).increment();
-            SILK_TRACE_AT(
-                enqueueCycles ? enqueueCycles : Tsc::getCycles(),
-                Scheduler,
-                FiberEnqueue,
-                fiberId,
-                home,
-                kInvalidProcessorNumber,
-                TraceEnqueueKind::SHARED_QUEUE_FULL);
+            if (traced) [[unlikely]]
+            {
+                SILK_TRACE_WRITE(
+                    enqueueCycles, Scheduler, FiberEnqueue, fiberId, home, kInvalidProcessorNumber, TraceEnqueueKind::SHARED_QUEUE_FULL);
+            }
         }
         else
         {
@@ -1703,9 +1725,11 @@ void FiberScheduler::sleep(uint64_t nanoseconds, SleepFuture * future) noexcept
     future->processorNumber = currentProcessor()->number;
 
     ProcessorState * processor = &scheduler->processorState[future->processorNumber];
+
+    // Before the push: once queued, the sleep can expire before a later record.
+    SILK_TRACE(Scheduler, SleepStart, future, nanoseconds);
     processor->sleepQueue.push(future);
     Perf::getSimpleCounter(simpleCounters[SLEEP_ENQUEUED], future->processorNumber).increment();
-    SILK_TRACE(Scheduler, SleepStart, future, nanoseconds);
 
     processor->wakeThread();
 }
@@ -1764,7 +1788,10 @@ void FiberScheduler::runScheduler(ProcessorState * processor) noexcept
 
     // Initialize per-CPU resources pinned to this CPU so that mmap'd memory
     // (io_uring rings, eventfd) is allocated on the local NUMA node.
-    Tracer::attachThread(TraceThreadKind::SCHEDULER, processor->number);
+    if (scheduler->tracerInitialized)
+    {
+        Tracer::attachThread(TraceThreadKind::SCHEDULER, processor->number);
+    }
     processor->initialize(processor->number);
     processor->initialized.store(true, std::memory_order_release);
 
@@ -1802,7 +1829,10 @@ void FiberScheduler::runScheduler(ProcessorState * processor) noexcept
         adjustPrefix(processor, nowCycles);
     }
 
-    Tracer::detachThread();
+    if (scheduler->tracerInitialized)
+    {
+        Tracer::detachThread();
+    }
 }
 
 bool FiberScheduler::runServiceLoop(ProcessorState * processor, uint64_t waitNs, CpuTimer * timer) noexcept
@@ -1921,7 +1951,6 @@ bool FiberScheduler::runStealLoop(ProcessorState * processor, uint64_t idleSince
         didWork |= serviced;
 
         // We have a limited budget to spend doing work for others.
-        bool stoleAny = false;
         uint32_t stolenCount = 0;
         for (nowCycles = Tsc::getCycles(); nowCycles < deadlineCycles; nowCycles = Tsc::getCycles())
         {
@@ -1937,7 +1966,6 @@ bool FiberScheduler::runStealLoop(ProcessorState * processor, uint64_t idleSince
             // Reassign stolen fiber to the current processor.
             fiber->processorNumber = processor->number;
             runFiber(fiber, timer);
-            stoleAny = true;
 
             // A stolen run is productive work - without it a pure thief would read as
             // pure idle and take the one-window shrink shortcut.
@@ -1946,7 +1974,7 @@ bool FiberScheduler::runStealLoop(ProcessorState * processor, uint64_t idleSince
 
         SILK_TRACE(Scheduler, StealVisit, victim->number, stolenCount, serviced);
 
-        if (stoleAny)
+        if (stolenCount)
         {
             // Drain whatever the steal loop left below the pressure-relief
             // threshold before moving on to the next victim.
@@ -1981,9 +2009,11 @@ bool FiberScheduler::parkProcessor(ProcessorState * processor, uint64_t waitNs, 
     // the park goes indefinite; the first processor right of it is the timed poller.
     bool indefinitePark = false;
     bool standby = false;
+    uint16_t decidedWidth = kInvalidProcessorNumber;
     if (waitNs >= options.maxWaitNs && !processor->sqReady())
     {
         uint16_t prefixCount = scheduler->prefixCount.load(std::memory_order_relaxed);
+        decidedWidth = prefixCount;
         if (!deadlineBounded && processor->prefixIndex > prefixCount)
         {
             indefinitePark = true;
@@ -2029,7 +2059,7 @@ bool FiberScheduler::parkProcessor(ProcessorState * processor, uint64_t waitNs, 
             Park,
             waitNs,
             processor->prefixIndex,
-            scheduler->prefixCount.load(std::memory_order_relaxed),
+            decidedWidth != kInvalidProcessorNumber ? decidedWidth : scheduler->prefixCount.load(std::memory_order_relaxed),
             indefinitePark ? TraceParkKind::INDEFINITE : (standby ? TraceParkKind::STANDBY : TraceParkKind::TIMED));
 
         parkExpired = processor->parkThread(waitNs, timer);
@@ -2186,24 +2216,45 @@ __attribute__((noinline)) void
 FiberScheduler::adjustPrefixSlow(ProcessorState * processor, uint64_t nowCycles, uint16_t prefixCount) noexcept
 {
     uint64_t elapsedCycles = nowCycles - processor->windowStartCycles;
-    CpuController::Window window = processor->window;
+
+    // The verdict's inputs, copied before evaluateWindow resets them.
+    bool traced = SILK_TRACE_IS_ENABLED(Scheduler, WindowVerdict);
+    CpuController::Window inputs;
+    if (traced) [[unlikely]]
+    {
+        inputs = processor->window;
+    }
+
     CpuController::Decision decision = scheduler->cpuController.evaluateWindow(
         &processor->window, processor->prefixIndex, prefixCount, scheduler->prefixTotal, elapsedCycles, nowCycles);
     processor->windowStartCycles = nowCycles;
 
-    SILK_TRACE_AT(
-        nowCycles,
-        Scheduler,
-        WindowVerdict,
-        processor->prefixIndex,
-        prefixCount,
-        window.rewardCount,
-        window.wasteCount,
-        window.backlogCount,
-        window.peakDispatched,
-        processor->window.lowWindowCount,
-        static_cast<TraceWidthAction>(decision.action),
-        decision.width);
+    if (traced) [[unlikely]]
+    {
+        uint16_t targetWidth = prefixCount;
+        if (decision.action == CpuController::Action::GROW)
+        {
+            targetWidth = prefixCount + 1;
+        }
+        else if (decision.action == CpuController::Action::SHRINK)
+        {
+            targetWidth = decision.width;
+        }
+
+        SILK_TRACE_WRITE(
+            nowCycles,
+            Scheduler,
+            WindowVerdict,
+            processor->prefixIndex,
+            prefixCount,
+            inputs.rewardCount,
+            inputs.wasteCount,
+            inputs.backlogCount,
+            inputs.peakDispatched,
+            inputs.lowWindowCount,
+            static_cast<TraceWidthAction>(decision.action),
+            targetWidth);
+    }
 
     if (decision.action == CpuController::Action::GROW)
     {
@@ -2331,7 +2382,7 @@ __attribute__((noinline)) bool FiberScheduler::handleCompletionQueueSlow(Process
     TSAN_ACQUIRE(processor);
 
     uint64_t entryCycles = 0;
-    if (processor->profiler || Tracer::isEnabled(Scheduler::IoComplete::GROUP_MASK))
+    if (processor->profiler)
     {
         entryCycles = Tsc::getCycles();
     }
@@ -2397,8 +2448,7 @@ __attribute__((noinline)) bool FiberScheduler::handleCompletionQueueSlow(Process
             }
 
             int result = cqe->res;
-            // The completions of one drain share its timestamp.
-            SILK_TRACE_AT(entryCycles, Scheduler, IoComplete, future, processor->number, result);
+            SILK_TRACE(Scheduler, IoComplete, future, processor->number, result);
             if (result >= 0)
             {
                 if (future->result)
@@ -2762,7 +2812,10 @@ void FiberScheduler::runThreadWorker(uint16_t workerNumber) noexcept
     int r = pinThreadToCpus(scheduler->activeMask);
     SILK_ASSERT(!r, "could not pin the worker thread to the active cpu set: r=%d", r);
 
-    Tracer::attachThread(TraceThreadKind::WORKER, workerNumber);
+    if (scheduler->tracerInitialized)
+    {
+        Tracer::attachThread(TraceThreadKind::WORKER, workerNumber);
+    }
 
     while (!scheduler->stopping.load(std::memory_order_relaxed))
     {
@@ -2778,7 +2831,10 @@ void FiberScheduler::runThreadWorker(uint16_t workerNumber) noexcept
         scheduler->parkThread();
     }
 
-    Tracer::detachThread();
+    if (scheduler->tracerInitialized)
+    {
+        Tracer::detachThread();
+    }
 }
 
 } // namespace silk

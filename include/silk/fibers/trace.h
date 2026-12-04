@@ -35,7 +35,12 @@ struct TraceArg<FiberId>
     static constexpr uint8_t ENUM_COUNT = 0;
 
     /** Return the raw identity. */
-    static uint64_t encode(FiberId fiberId) noexcept { return fiberId.raw; }
+    static uint64_t encode(FiberId fiberId) noexcept;
 };
+
+inline uint64_t TraceArg<FiberId>::encode(FiberId fiberId) noexcept
+{
+    return fiberId.raw;
+}
 
 } // namespace silk

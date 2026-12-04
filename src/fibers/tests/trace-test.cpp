@@ -14,6 +14,18 @@
 
 #include <unistd.h>
 
+// An application provider as an application declares it: outside namespace silk, its own id page and group
+// bit, a FiberId argument.
+SILK_TRACE_ENUM(RequestKind, READ, WRITE)
+
+// clang-format off
+#define APP_TRACE_GROUPS(x) x(REQUEST, 32)
+#define APP_TRACE_EVENTS(x) \
+    x(RequestStart, REQUEST, (uint64_t, RequestKind), ("request", "kind")) \
+    x(RequestDone,  REQUEST, (uint64_t, uint32_t, silk::FiberId), ("request", "bytes", "owner"))
+// clang-format on
+SILK_TRACE_DECLARE_PROVIDER(App, 0x1000, APP_TRACE_GROUPS, APP_TRACE_EVENTS)
+
 namespace silk
 {
 
@@ -247,16 +259,6 @@ TEST(FiberTrace, IoCompletionNamesItsSubmission)
     ASSERT_TRUE(completed);
 }
 
-// The application provider of the docs/trace.md example, verbatim.
-SILK_TRACE_ENUM(RequestKind, READ, WRITE)
-
-// clang-format off
-#define APP_TRACE_GROUPS(x) x(REQUEST, 32)
-#define APP_TRACE_EVENTS(x) \
-    x(RequestStart, REQUEST, (uint64_t, RequestKind), ("request", "kind")) \
-    x(RequestDone,  REQUEST, (uint64_t, uint32_t, FiberId), ("request", "bytes", "owner"))
-// clang-format on
-SILK_TRACE_DECLARE_PROVIDER(App, 0x1000, APP_TRACE_GROUPS, APP_TRACE_EVENTS)
 
 TEST(FiberTrace, ApplicationEventsRecordInsideTheRunOfTheirFiber)
 {
@@ -264,7 +266,7 @@ TEST(FiberTrace, ApplicationEventsRecordInsideTheRunOfTheirFiber)
     GTEST_SKIP() << "trace probes are compiled out";
 #endif
     Error error;
-    int r = Tracer::registerProvider(&App::provider, &error);
+    int r = Tracer::registerProvider(&::App::provider, &error);
     ASSERT_EQ(r, 0);
 
     uint64_t mask = 0;
@@ -281,8 +283,8 @@ TEST(FiberTrace, ApplicationEventsRecordInsideTheRunOfTheirFiber)
         static int fiberMain(Params * params) noexcept
         {
             *params->fiberId = FiberScheduler::getCurrentFiberId();
-            SILK_TRACE(App, RequestStart, 7, RequestKind::READ);
-            SILK_TRACE(App, RequestDone, 7, 512, *params->fiberId);
+            SILK_TRACE(::App, RequestStart, 7, ::RequestKind::READ);
+            SILK_TRACE(::App, RequestDone, 7, 512, *params->fiberId);
             return 0;
         }
     };
@@ -309,16 +311,16 @@ TEST(FiberTrace, ApplicationEventsRecordInsideTheRunOfTheirFiber)
             {
                 running = false;
             }
-            else if (record.eventId == App::RequestStart::ID)
+            else if (record.eventId == ::App::RequestStart::ID)
             {
                 ASSERT_TRUE(running);
-                ASSERT_EQ(decodeArg<App::RequestStart>(record.lanes, 1), uint64_t(RequestKind::READ));
+                ASSERT_EQ(decodeArg<::App::RequestStart>(record.lanes, 1), uint64_t(::RequestKind::READ));
             }
-            else if (record.eventId == App::RequestDone::ID)
+            else if (record.eventId == ::App::RequestDone::ID)
             {
                 ASSERT_TRUE(running);
-                ASSERT_EQ(decodeArg<App::RequestDone>(record.lanes, 1), 512u);
-                ASSERT_EQ(decodeArg<App::RequestDone>(record.lanes, 2), fiberId.raw);
+                ASSERT_EQ(decodeArg<::App::RequestDone>(record.lanes, 1), 512u);
+                ASSERT_EQ(decodeArg<::App::RequestDone>(record.lanes, 2), fiberId.raw);
                 found = true;
             }
         }

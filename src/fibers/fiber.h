@@ -549,6 +549,9 @@ struct FiberScheduler::SchedulerState
         uint16_t schedulerThreadCount = 0;
         uint16_t workerThreadCount = 0;
 
+        // True when initialize set up the tracer, so the scheduler threads bind rings and destroy frees them.
+        bool tracerInitialized = false;
+
         std::unique_ptr<std::thread[]> schedulerThreads;
         std::unique_ptr<std::thread[]> workerThreads;
 
