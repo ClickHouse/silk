@@ -79,10 +79,10 @@ static void storeExceptionState(const CxaEhGlobals & state) noexcept
 // on every thread to list RUNNING fibers.
 thread_local Fiber * threadFiber = nullptr;
 
-// Set for the lifetime of a scheduler thread. A scheduler thread must never block
-// on the proxy path - a blocked scheduler thread stops draining its ring and wedges
-// the processor - so the proxy park fails loud when this is set.
-static thread_local bool schedulerThread = false;
+// The processor of a scheduler thread, set for its lifetime; kInvalidProcessorNumber on any other
+// thread. A scheduler thread must never block on the proxy path - a blocked scheduler thread stops
+// draining its ring and wedges the processor - so the proxy park fails loud when this is set.
+static thread_local uint16_t schedulerProcessorNumber = kInvalidProcessorNumber;
 
 Fiber::Fiber(bool isProxyFiber) noexcept
     : state(isProxyFiber ? FiberState::RUNNING : FiberState::SUSPENDED)
@@ -343,7 +343,7 @@ void Fiber::parkThread() noexcept
     // park means a completion callback or another thread-context hook issued a
     // blocking call inside the service loop - the processor would stop draining its
     // ring until someone else completes the wait.
-    SILK_ASSERT(!schedulerThread, "a completion callback blocked the scheduler thread");
+    SILK_ASSERT(schedulerProcessorNumber == kInvalidProcessorNumber, "a completion callback blocked the scheduler thread");
 
     Perf::getSimpleCounter(simpleCounters[PROXY_FIBER_PARKED]).increment();
 
@@ -443,14 +443,19 @@ FiberId FiberScheduler::ProcessorState::allocateFiberId(uint8_t category) noexce
 
 void FiberScheduler::ProcessorState::profileEvent(ProfileEventKind kind, uint8_t category, uint64_t durationCycles) noexcept
 {
-    ProfileEvent event;
-    event.duration = durationCycles;
-    event.category = category;
-    event.kind = static_cast<uint8_t>(kind);
-
-    if (!profiler->enqueue(event))
+    // Each ring has one producer, also when a thief runs the service loop of a victim. reportLatency
+    // merges all rings, so the ring only decides which CPU counts an overflow and which events it drops.
+    if (schedulerProcessorNumber != kInvalidProcessorNumber)
     {
-        Perf::getSimpleCounter(simpleCounters[PROFILE_RING_OVERFLOW], number).increment();
+        ProfileEvent event;
+        event.duration = durationCycles;
+        event.category = category;
+        event.kind = static_cast<uint8_t>(kind);
+
+        if (!scheduler->processorState[schedulerProcessorNumber].profiler->enqueue(event))
+        {
+            Perf::getSimpleCounter(simpleCounters[PROFILE_RING_OVERFLOW], schedulerProcessorNumber).increment();
+        }
     }
 }
 
@@ -1692,7 +1697,7 @@ LatencyReport FiberScheduler::reportLatency(ProfileEventKind kind, uint8_t categ
 
 void FiberScheduler::runScheduler(ProcessorState * processor) noexcept
 {
-    schedulerThread = true;
+    schedulerProcessorNumber = processor->number;
 
     int r = pinThreadToCpu(processor->number);
     SILK_ASSERT(!r, "could not pin the scheduler thread to its cpu: r=%d", r);
@@ -2277,8 +2282,8 @@ __attribute__((noinline)) bool FiberScheduler::handleCompletionQueueSlow(Process
             {
                 uint64_t nowCycles = Tsc::getCycles();
                 uint64_t submitCycles = processor->lastSubmitCycles.load(std::memory_order_relaxed);
-                processor->profileEvent(ProfileEventKind::IO_WAIT, future->category, nowCycles - future->submitTimestamp);
-                processor->profileEvent(ProfileEventKind::SQ_WAIT, future->category, submitCycles - future->submitTimestamp);
+                ProcessorState::profileEvent(ProfileEventKind::IO_WAIT, future->category, nowCycles - future->submitTimestamp);
+                ProcessorState::profileEvent(ProfileEventKind::SQ_WAIT, future->category, submitCycles - future->submitTimestamp);
             }
 
             int result = cqe->res;
@@ -2334,7 +2339,7 @@ __attribute__((noinline)) bool FiberScheduler::handleCompletionQueueSlow(Process
     if (didWork && processor->profiler)
     {
         uint64_t durationCycles = entryCycles - processor->lastServiceCycles.load(std::memory_order_relaxed);
-        processor->profileEvent(ProfileEventKind::CQ_WAIT, 0, durationCycles);
+        ProcessorState::profileEvent(ProfileEventKind::CQ_WAIT, 0, durationCycles);
     }
 
     return didWork;
@@ -2496,11 +2501,11 @@ void FiberScheduler::runFiber(Fiber * fiber, CpuTimer * timer) noexcept
         if (processor->profiler)
         {
             runStartCycles = Tsc::getCycles();
-            processor->profileEvent(ProfileEventKind::READY_WAIT, fiber->fiberId.category, runStartCycles - fiber->submitTimestamp);
+            ProcessorState::profileEvent(ProfileEventKind::READY_WAIT, fiber->fiberId.category, runStartCycles - fiber->submitTimestamp);
 
             if (fiber->suspendTimestamp)
             {
-                processor->profileEvent(
+                ProcessorState::profileEvent(
                     ProfileEventKind::SUSPEND_WAIT, fiber->fiberId.category, fiber->submitTimestamp - fiber->suspendTimestamp);
                 fiber->suspendTimestamp = 0;
             }
@@ -2535,7 +2540,7 @@ void FiberScheduler::runFiber(Fiber * fiber, CpuTimer * timer) noexcept
     {
         if (processor->profiler)
         {
-            processor->profileEvent(ProfileEventKind::FIBER_RUN, fiber->fiberId.category, Tsc::getCycles() - runStartCycles);
+            ProcessorState::profileEvent(ProfileEventKind::FIBER_RUN, fiber->fiberId.category, Tsc::getCycles() - runStartCycles);
         }
 
         timer->reset(simpleCounters[SCHEDULER_SYSTEM_TIME], fiber->processorNumber);
