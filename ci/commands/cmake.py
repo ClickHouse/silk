@@ -20,6 +20,7 @@ class BuildParams:
     aws: bool = False
     jemalloc: bool = False
     lto: bool = False
+    no_trace: bool = False
 
 
 def cmd_clean() -> None:
@@ -92,6 +93,8 @@ def _configure(preset: str, params: BuildParams) -> None:
         args += ["-DBUILD_JEMALLOC=ON"]
     if params.lto:
         args += ["-DLTO=ON"]
+    if params.no_trace:
+        args += ["-DSILK_TRACE=OFF"]
     run(*args)
 
 

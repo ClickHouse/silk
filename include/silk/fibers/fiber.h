@@ -192,9 +192,26 @@ public:
         // here, intersected with the affinity mask of the thread calling
         // initialize. All CPUs are set by default, admitting the whole affinity
         // mask; clear the bits of CPUs to reserve (CPU_CLR). The intersection
-        // must be non-empty. Consumed by initialize; rides the struct tail, no
-        // steady-state reader.
+        // must be non-empty. Consumed by initialize; no steady-state reader.
         cpu_set_t cpuMask = defaultCpuMask();
+
+        // Event tracer ring of each scheduler thread, in 32-byte slots (rounded up to a power of
+        // two). Zero leaves the tracer uninitialized: no rings, nothing recorded.
+        uint32_t traceSchedulerSlots = 32 * 1024;
+
+        // Event tracer ring of each thread worker, in slots.
+        uint32_t traceWorkerSlots = 4 * 1024;
+
+        // Event tracer ring of each other thread (the main thread, application threads that
+        // schedule or wait for fibers), in slots.
+        uint32_t traceExternalSlots = 4 * 1024;
+
+        // Event tracer rings for other threads; a thread takes one at its first event and returns
+        // it at exit.
+        uint16_t traceExternalBuffers = 16;
+
+        // Trace groups enabled at initialize; none by default.
+        uint64_t traceGroups = 0;
     };
 
     /** Return the cpu_set_t with every CPU set - the cpuMask default. */
@@ -791,7 +808,7 @@ private:
     static bool handleExpiredWaiters(ProcessorState * processor) noexcept;
     static void handleExpiredWaitersSlow(ProcessorState * processor, SleepFuture * sleepFuture, uint64_t nowCycles) noexcept;
     static void runFiber(Fiber * fiber, CpuTimer * timer) noexcept;
-    static void runThreadWorker() noexcept;
+    static void runThreadWorker(uint16_t workerNumber) noexcept;
 
     //
     // State.

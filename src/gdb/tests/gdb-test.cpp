@@ -117,6 +117,13 @@ static constexpr int N_SLEEPERS = 3;
 
 // Named breakpoint target: set "b gdb_ready" in GDB.
 // noinline + asm barrier prevent the compiler from optimizing the call away.
+// Read by autotest.py: the trace checks need the probes compiled in.
+#if defined(SILK_TRACE_DISABLED)
+__attribute__((used)) static volatile bool gdbTestTraceProbes = false;
+#else
+__attribute__((used)) static volatile bool gdbTestTraceProbes = true;
+#endif
+
 __attribute__((noinline, used)) static void gdb_ready()
 {
     asm volatile("" ::: "memory");
@@ -125,7 +132,10 @@ __attribute__((noinline, used)) static void gdb_ready()
 int main()
 {
     silk::initialize();
-    silk::FiberScheduler::initialize();
+
+    // Every trace group on, so the trace commands have records to read.
+    silk::FiberScheduler::Options options{.traceGroups = UINT64_MAX};
+    silk::FiberScheduler::initialize(&options);
 
     // Spinner stays RUNNING on a CPU.
     silk::FiberFuture spinner;

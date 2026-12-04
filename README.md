@@ -15,6 +15,7 @@ Fibers are lightweight stackful coroutines that suspend rather than block their 
 - [`docs/scheduler.md`](docs/scheduler.md) — scheduler loop, context switching, suspension pattern, async IO, sleep cancellation, work-stealing design, and performance benchmarks
 - [`docs/simulator.md`](docs/simulator.md) — fiber workload simulator: pipeline config format, step types, parameterized scenarios, and modeling limits
 - [`docs/sync.md`](docs/sync.md) — synchronization primitives: `FiberFuture`, `FiberFutex`, `FiberMutex`, `FiberSequencer`, `FiberEvent`, `FairFiberMutex`
+- [`docs/trace.md`](docs/trace.md) - in-memory event tracer: per-thread rings, event declaration, groups, scheduler events, gdb and `./bb trace` readout, cost
 - [`docs/tls.md`](docs/tls.md) - thread-local storage with migrating fibers: why native `thread_local` is unsafe across a suspension, the rules for fiber code, and how silk hardens its own context accessors
 - [`docs/util.md`](docs/util.md) — utility library: lock-free data structures, TSC timing, memory pool, CPU topology, logging, assertions
 - [`src/fibers/tests/`](src/fibers/tests/) — usage examples: fiber lifecycle, futures, synchronization primitives, async IO
@@ -49,9 +50,9 @@ Runtime dependencies for optional benchmarks: nginx (only for `http-perf --nginx
 
 ### Commands
 
-#### `configure [--build-poco] [--build-aws] [--build-jemalloc]`
+#### `configure [--build-poco] [--build-aws] [--build-jemalloc] [--no-trace]`
 
-Configure (or reconfigure) the CMake build directory. Optional flags enable components that are off by default: `--build-poco` enables `http-perf` (requires Poco), `--build-aws` enables `s3-perf` (requires the AWS SDK), `--build-jemalloc` enables jemalloc (used by `http-perf` and `s3-perf` to improve allocator performance).
+Configure (or reconfigure) the CMake build directory. Optional flags enable components that are off by default: `--build-poco` enables `http-perf` (requires Poco), `--build-aws` enables `s3-perf` (requires the AWS SDK), `--build-jemalloc` enables jemalloc (used by `http-perf` and `s3-perf` to improve allocator performance). `--no-trace` compiles the tracer's probes out.
 
 ```
 ./bb configure
@@ -133,6 +134,20 @@ Build and run benchmarks.
 ```
 ./bb -b release bench
 ./bb -b release bench -R LockFreeQueue
+```
+
+#### `trace {show,stats,perfetto,index,schema,sql,report} FILE [ARG] [--fiber CPU:COUNTER] [--cpu C] [--event REGEX] [--begin US] [--end US] [--binary PATH] [--output PATH] [--limit N] [--show-sql]`
+
+Read a dump written by `Tracer::dump` or the gdb command `fiber-trace-save`: `show` prints a timeline, `stats` prints event rates, latency distributions, dispatch pass depth, ready queue length at dequeue and width changes, `perfetto` writes a Perfetto trace, and `index` builds a SQLite database of the records and the reconstructed scheduler facts. On a database, `schema [TABLE]` describes it, `sql QUERY` runs a read-only query, and `report [NAME]` lists or runs the stored queries. See `docs/trace.md`.
+
+```
+./bb simulator chain --trace all --trace-out build/tmp/chain.trace
+./bb trace stats build/tmp/chain.trace
+./bb trace show build/tmp/chain.trace --cpu 3 --binary build/debug/bin/fibers-simulator
+./bb trace perfetto build/tmp/chain.trace
+./bb trace index build/tmp/chain.trace
+./bb trace report build/tmp/chain.sqlite deep-passes
+./bb trace sql build/tmp/chain.sqlite 'SELECT source, count(*) FROM fiber_run GROUP BY source'
 ```
 
 ---

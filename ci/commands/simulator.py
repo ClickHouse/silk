@@ -24,6 +24,8 @@ class SimulatorParams:
     flamegraph: bool = False
     print_counters: bool = False
     disable_cpu_adjust: bool = False
+    trace: str = ""
+    trace_out: str = ""
     timeout: int = 180
 
 
@@ -64,6 +66,10 @@ def cmd_simulator(preset: str, config: str, params: SimulatorParams) -> None:
         args += ["--print-counters"]
     if params.disable_cpu_adjust:
         args += ["--disable-cpu-adjust"]
+    if params.trace:
+        args += ["--trace-groups", params.trace]
+    if params.trace_out:
+        args += ["--trace-out", params.trace_out]
 
     param_note = f" ({', '.join(params.param)})" if params.param else ""
     print()

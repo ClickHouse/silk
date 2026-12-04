@@ -30,6 +30,18 @@ from ci.commands.perf import PERF_TARGETS, cmd_perf
 from ci.commands.process import log
 from ci.commands.s3_perf import S3PerfParams, cmd_s3_perf
 from ci.commands.simulator import SimulatorParams, cmd_simulator
+from ci.commands.trace import (
+    TraceParams,
+    cmd_trace_perfetto,
+    cmd_trace_show,
+    cmd_trace_stats,
+)
+from ci.commands.trace_index import (
+    cmd_trace_index,
+    cmd_trace_report,
+    cmd_trace_schema,
+    cmd_trace_sql,
+)
 
 SANITIZERS: dict[str, str] = {
     "thread": "tsan",
@@ -70,6 +82,9 @@ NET_PERF_HELP = {
     "delay": "server-side delay per message (e.g. 1ms, 100us)",
     "stall_rate": "per-connection Poisson rate of stall messages in Hz, 0 disables",
     "stall_duration": "stall duration per stall event (e.g. 100us, 1ms)",
+    "trace": "net-perf server trace groups: all, or a comma list of group names (silk: fiber, io, sync, sched, width)",
+    "trace_out": "write the net-perf server's trace rings to this file at exit, for ./bb trace",
+    "trace_slots": "slots per net-perf server trace ring (32 bytes each), 0 for the default",
 }
 
 HTTP_PERF_HELP = {
@@ -101,6 +116,20 @@ SIMULATOR_HELP = {
     "param": "override a config param; repeatable, comma-separated pairs allowed",
     "print_counters": "print the scheduler-latency histograms and counters after the run",
     "disable_cpu_adjust": "pin the scheduler CPU width at full (static-width baselines)",
+    "trace": "trace groups to record: all, or a comma list of group names (silk: fiber, io, sync, sched, width)",
+    "trace_out": "write the trace rings to this file at exit, for ./bb trace",
+}
+
+TRACE_HELP = {
+    "fiber": "keep the records that name this fiber (CPU:COUNTER as printed)",
+    "cpu": "keep the records of this scheduler CPU's ring",
+    "event": "keep the events whose name matches this regex",
+    "begin": "skip the records before this offset from the first record, in microseconds",
+    "end": "stop at this offset from the first record, in microseconds",
+    "output": "perfetto: the output file (default: the dump path with .pftrace)",
+    "binary": "the executable that wrote the dump, to name suspend callbacks",
+    "limit": "sql / report: print at most this many rows",
+    "show_sql": "report: print the stored query before its result",
 }
 
 # The list fields whose flag takes one value per occurrence, so a positional may follow it.
@@ -126,6 +155,14 @@ _METAVARS = {
     "timeout": "SECONDS",
     "stall_rate": "HZ",
     "param": "NAME=VALUE",
+    "fiber": "CPU:COUNTER",
+    "begin": "US",
+    "end": "US",
+    "output": "PATH",
+    "limit": "N",
+    "trace": "GROUPS",
+    "trace_out": "PATH",
+    "trace_slots": "N",
     "endpoint": "URL",
     "bucket": "NAME",
     "key": "NAME",
@@ -269,6 +306,12 @@ def _build_parser() -> argparse.ArgumentParser:
         dest="lto",
         action="store_true",
         help="build with ThinLTO",
+    )
+    configure_parser.add_argument(
+        "--no-trace",
+        dest="no_trace",
+        action="store_true",
+        help="compile the trace probes out",
     )
 
     build_parser = sub.add_parser("build", help="build the project (default command)")
@@ -415,6 +458,29 @@ def _build_parser() -> argparse.ArgumentParser:
     s3_perf_parser = sub.add_parser("s3-perf", help="build then run s3-perf")
     _add_params_args(s3_perf_parser, S3PerfParams, S3_PERF_HELP)
 
+    trace_parser = sub.add_parser(
+        "trace", help="read a trace dump: timeline, statistics, or Perfetto export"
+    )
+    trace_parser.add_argument(
+        "action",
+        choices=["show", "stats", "perfetto", "index", "schema", "sql", "report"],
+        help="show: timeline; stats: standard analyses; perfetto: write a Perfetto trace; index: build the "
+        "SQLite index for agents; schema / sql / report: describe, query, or run a stored query on an index",
+    )
+    trace_parser.add_argument(
+        "dump",
+        metavar="FILE",
+        help="the dump (Tracer::dump or fiber-trace-save); for schema / sql / report, the index",
+    )
+    trace_parser.add_argument(
+        "argument",
+        nargs="?",
+        default="",
+        metavar="ARG",
+        help="schema: a table; sql: the query; report: a stored query name",
+    )
+    _add_params_args(trace_parser, TraceParams, TRACE_HELP)
+
     return parser
 
 
@@ -430,7 +496,10 @@ def _run_command(args: argparse.Namespace, extra: list[str], preset: str) -> Non
         cmd_lint()
     elif args.command == "configure":
         _check_no_extra(extra)
-        cmd_configure(preset, BuildParams(args.poco, args.aws, args.jemalloc, args.lto))
+        cmd_configure(
+            preset,
+            BuildParams(args.poco, args.aws, args.jemalloc, args.lto, args.no_trace),
+        )
     elif args.command == "build":
         _check_no_extra(extra)
         cmd_build(preset, args.targets)
@@ -491,6 +560,23 @@ def _run_command(args: argparse.Namespace, extra: list[str], preset: str) -> Non
         _check_no_extra(extra)
         cmd_build(preset, ["s3-perf"])
         cmd_s3_perf(preset, _params(args, S3PerfParams))
+    elif args.command == "trace":
+        _check_no_extra(extra)
+        trace_params = _params(args, TraceParams)
+        if args.action == "schema":
+            cmd_trace_schema(args.dump, args.argument)
+        elif args.action == "sql":
+            cmd_trace_sql(args.dump, args.argument, trace_params)
+        elif args.action == "report":
+            cmd_trace_report(args.dump, args.argument, trace_params)
+        else:
+            trace_commands = {
+                "show": cmd_trace_show,
+                "stats": cmd_trace_stats,
+                "perfetto": cmd_trace_perfetto,
+                "index": cmd_trace_index,
+            }
+            trace_commands[args.action](args.dump, trace_params)
 
 
 def main() -> None:

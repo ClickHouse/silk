@@ -18,6 +18,17 @@ void printSchedulerLatency() noexcept;
 void printPmc(const Pmc::Counts & counts, uint64_t windowIos) noexcept;
 
 /**
+ * Enable the named trace groups (Tracer::parseGroups syntax) after FiberScheduler::initialize registered the
+ * scheduler's groups. Asserts on an unknown name.
+ */
+void enableTraceGroups(const char * names) noexcept;
+
+/**
+ * Write the tracer's rings to path; logs and returns the errno on failure.
+ */
+int writeTraceDump(const char * path) noexcept;
+
+/**
  * Print the "counters" JSON section: scheduler-wide simple counters.
  * Outputs no trailing comma; intended as the last field of the JSON object.
  */

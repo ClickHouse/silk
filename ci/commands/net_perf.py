@@ -1,6 +1,7 @@
 import json
 import os
 import subprocess
+import sys
 from dataclasses import dataclass, field
 from enum import Enum
 
@@ -8,6 +9,7 @@ from ci.commands.counters import print_counters, print_server_counters
 from ci.commands.process import (
     ROOT,
     cpu_split,
+    log,
     run_capture,
     start_server,
     verbose_flags,
@@ -45,6 +47,9 @@ class NetPerfParams:
     client_cpus: str = ""
     flamegraph: bool = False
     print_counters: bool = False
+    trace: str = ""
+    trace_out: str = ""
+    trace_slots: int = 0
     timeout: int = 180
 
 
@@ -72,6 +77,16 @@ def _start_local_server(
     ]
     if params.print_counters:
         args += ["--print-counters"]
+    if params.trace or params.trace_out:
+        if os.path.basename(net_perf) != "net-perf":
+            log.error("--trace and --trace-out need the silk net-perf server")
+            sys.exit(1)
+        if params.trace:
+            args += ["--trace-groups", params.trace]
+        if params.trace_out:
+            args += ["--trace-out", params.trace_out]
+        if params.trace_slots:
+            args += ["--trace-slots", str(params.trace_slots)]
     stdout = subprocess.PIPE if params.print_counters else None
     return start_server(
         *args, *verbose_flags(), host=params.host, port=params.port, stdout=stdout
@@ -124,7 +139,14 @@ def cmd_net_perf(preset: str, engine: NetPerfEngine, params: NetPerfParams) -> N
     server_cpus, client_cpus = cpu_split(params.server_cpus, params.client_cpus)
 
     server: subprocess.Popen[str] | None = None
-    if params.host in ("127.0.0.1", "localhost"):
+    local = params.host in ("127.0.0.1", "localhost")
+    if (params.trace or params.trace_out or params.trace_slots) and not local:
+        log.error(
+            "--trace, --trace-out and --trace-slots trace the local server; host %s runs none",
+            params.host,
+        )
+        sys.exit(1)
+    if local:
         server = _start_local_server(net_perf, server_cpus, params)
 
     try:
@@ -163,3 +185,10 @@ def cmd_net_perf(preset: str, engine: NetPerfEngine, params: NetPerfParams) -> N
             server_stdout, _ = server.communicate()
             if params.print_counters:
                 print_server_counters(server_stdout)
+            if params.trace_out and server.returncode:
+                log.error(
+                    "the server could not write the trace to %s: r=%d",
+                    params.trace_out,
+                    server.returncode,
+                )
+                sys.exit(1)
