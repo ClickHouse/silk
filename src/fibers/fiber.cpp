@@ -441,11 +441,10 @@ FiberId FiberScheduler::ProcessorState::allocateFiberId(uint8_t category) noexce
     return fiberId;
 }
 
-// Write into the ring of the calling scheduler thread, so each ring keeps one producer even when a
-// thief runs the service loop of a victim; other threads drop the event. reportLatency merges all
-// rings, so the choice of ring does not change the report.
 void FiberScheduler::ProcessorState::profileEvent(ProfileEventKind kind, uint8_t category, uint64_t durationCycles) noexcept
 {
+    // Each ring has one producer, also when a thief runs the service loop of a victim. reportLatency
+    // merges all rings, so the ring only decides which CPU counts an overflow and which events it drops.
     if (schedulerProcessorNumber != kInvalidProcessorNumber)
     {
         ProfileEvent event;
