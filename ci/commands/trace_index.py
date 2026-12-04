@@ -25,7 +25,7 @@ from ci.commands.trace import (
 )
 from ci.commands.trace_facts import Facts, Run, build_facts
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 # The derived tables, their grain, and what each column means. Stored in the doc table, printed by schema.
 DOCS: dict[str, tuple[str, dict[str, str]]] = {
@@ -33,8 +33,10 @@ DOCS: dict[str, tuple[str, dict[str, str]]] = {
         "one row per property of the dump: schema_version, tsc_frequency, origin_ns, records, mask_history "
         "(absent: the dump has no change history, the coverage is unknown and every group counts as always "
         "on; complete; partial: older changes are lost and the coverage before the first one is unknown), "
-        "snapshot_ns (the coverage after it is unknown), capture_start_ns, complete_from_ns (from then on no "
-        "ring has lost records), "
+        "coverage (known, or unknown: no change history, no snapshot line, or more disabled events than the dump "
+        "lists; then every group and event counts as on, and the facts are unproven, not ok), snapshot_ns (the "
+        "configuration horizon: the coverage after it is unknown), capture_start_ns, complete_from_ns (up to "
+        "then a ring may have lost records), "
         "dropped_continuation (two-slot records whose second slot is not a continuation), "
         "dropped_before_capture, unknown_records, io_unmatched_completions",
         {},
@@ -122,7 +124,8 @@ DOCS: dict[str, tuple[str, dict[str, str]]] = {
             "epoch_id": "owner of the ring during the run; joins ring_epoch",
             "exec_cpu": "CPU the run started on",
             "source": "local (dispatch pass of a scheduler thread), steal (steal loop), worker (thread-mode "
-            "worker), external, none or unknown (a ring owner that is not known)",
+            "worker), external, none, or unknown (a ring owner that is not known, or a steal right before the "
+            "run would not have been recorded)",
             "victim_cpu": "the queue a stolen run came from; NULL otherwise",
             "pass_id": "dispatch_pass that ran it; NULL for steal, worker and the runs of a pass that is not "
             "in the dump or not covered by SCHED",
@@ -133,8 +136,11 @@ DOCS: dict[str, tuple[str, dict[str, str]]] = {
             "callback": "suspend callback address of a switch_out",
             "callback_name": "symbol of callback when the index was built with --binary",
             "result": "fiber result of a stop",
-            "quality": "ok; right_open when the dump ends inside the run; cut when FIBER was off or the ring "
-            "changed owner during the run, so its end is unknown",
+            "quality": "ok;"
+            " unproven when the records support it but the dump does not prove its coverage (meta coverage unknown);"
+            " right_open when the dump ends inside the run; cut when FIBER or a run event (FiberRun, "
+            "FiberSwitchOut, FiberStop) was not proven recorded, or the ring changed owner, during the run, so "
+            "its end is unknown",
         },
     ),
     "ready_wait": (
@@ -164,10 +170,12 @@ DOCS: dict[str, tuple[str, dict[str, str]]] = {
             "enqueue_ns": "FiberEnqueue time",
             "run_ns": "FiberRun time",
             "wait_ns": "run_ns - enqueue_ns",
-            "quality": "ok; cut when FIBER was not proven recorded between the enqueue and the run (a group-off "
-            "period, an event switch change, a time before the change history or after the snapshot); "
-            "ambiguous when a ring lost records after the enqueue time (meta complete_from_ns), or the enqueue "
-            "and the run have equal TSC values in different rings",
+            "quality": "ok;"
+            " unproven when the records support it but the dump does not prove its coverage (meta coverage unknown);"
+            " cut when FIBER, FiberEnqueue or FiberRun was not proven recorded between the enqueue and the run (a "
+            "group or event off, a time before the change history or after the snapshot); ambiguous when a ring "
+            "may have lost records after the enqueue (meta complete_from_ns), or the enqueue and the run have "
+            "equal TSC values in different rings",
         },
     ),
     "dispatch_pass": (
@@ -181,8 +189,9 @@ DOCS: dict[str, tuple[str, dict[str, str]]] = {
             "distinct_fibers": "distinct fibers among the members",
             "first_run_ns": "start of the first member run",
             "end_ns": "DispatchPass time",
-            "quality": "ok when members = dispatched; left_open for the first pass of a ring that lost older "
-            "records; cut when FIBER or SCHED was off during the pass; mismatch otherwise",
+            "quality": "ok, or unproven when the dump does not prove its coverage, when members = dispatched; "
+            "left_open for the first pass of a ring that lost older records; cut when a group or event of the "
+            "runs, of steals or of DispatchPass was not proven recorded during the pass; mismatch otherwise",
         },
     ),
     "io_op": (
@@ -200,10 +209,12 @@ DOCS: dict[str, tuple[str, dict[str, str]]] = {
             "result": "CQE result",
             "latency_ns": "complete_ns - enqueue_ns: queue before submit + kernel + wait for the drain",
             "enqueue_run_id": "run that issued the IO",
-            "quality": "ok; right_open when the dump has no completion; ambiguous when a later IoEnqueue "
-            "reused the future and processor first, a ring lost records after the enqueue time (meta "
-            "complete_from_ns), or the enqueue and the completion have equal TSC values in different rings; cut "
-            "when IO was not proven recorded between them",
+            "quality": "ok;"
+            " unproven when the records support it but the dump does not prove its coverage (meta coverage unknown);"
+            " right_open when the dump has no completion; ambiguous when a later IoEnqueue reused the future and "
+            "processor first, a ring may have lost records after the enqueue (meta complete_from_ns), or the "
+            "enqueue and the completion have equal TSC values in different rings; cut when IO, IoEnqueue or "
+            "IoComplete was not proven recorded between them",
         },
     ),
     "park_interval": (
@@ -217,8 +228,18 @@ DOCS: dict[str, tuple[str, dict[str, str]]] = {
             "start_ns": "Park time",
             "end_ns": "Unpark time; NULL unless quality is ok",
             "outcome": "WOKEN or EXPIRED; NULL unless quality is ok",
-            "quality": "ok; right_open when the ring ends inside the park; cut when SCHED was off, the ring "
-            "changed owner, or another Park came before the Unpark",
+            "quality": "ok;"
+            " unproven when the records support it but the dump does not prove its coverage (meta coverage unknown);"
+            " right_open when the ring ends inside the park; cut when SCHED, Park or Unpark was not proven "
+            "recorded, the ring changed owner, or another Park came before the Unpark",
+        },
+    ),
+    "verdict_link": (
+        "one row per VOTE grow whose window verdict is proven; width_change.verdict_eid reads it",
+        {
+            "change_eid": "the Grow record",
+            "verdict_eid": "the one GROW WindowVerdict before it in the same ring and epoch, with the same raw "
+            "cycles and target from + 1, linked to no other grow, while WindowVerdict was recorded",
         },
     ),
     "width_change": (
@@ -240,31 +261,37 @@ DOCS: dict[str, tuple[str, dict[str, str]]] = {
     "recipe": ("one row per stored query; ./bb trace report DB NAME runs it", {}),
 }
 
+# The fact qualities the stored queries count: ok, and unproven in a dump whose coverage is not known.
+SUPPORTED = "IN ('ok', 'unproven')"
+# The label of a ready wait's waker: no fiber only when the absence is proven.
+WAKER_LABEL = "coalesce(wf.label, CASE WHEN w.waker_quality = 'ok' THEN 'no fiber' ELSE 'unknown' END)"
+
 # Stored queries: name, the question it answers, the SQL. A :fiber parameter takes --fiber.
 RECIPES: list[tuple[str, str, str]] = [
     (
         "deep-passes",
         "Which fibers ran in dispatch passes deeper than 18 (the passes that win the width grow vote)?",
-        """SELECT p.exec_cpu, count(DISTINCT p.pass_id) AS passes, round(avg(p.dispatched), 1) AS avg_depth,
-       f.label AS fiber, f.name, count(*) AS runs
+        f"""SELECT p.exec_cpu, count(DISTINCT p.pass_id) AS passes, round(avg(p.dispatched), 1) AS avg_depth,
+       f.label AS fiber, f.name, count(*) AS runs, group_concat(DISTINCT p.quality) AS quality
 FROM dispatch_pass p JOIN fiber_run r USING(pass_id) JOIN fiber f USING(fiber_id)
-WHERE p.dispatched > 18 AND p.quality = 'ok'
+WHERE p.dispatched > 18 AND p.quality {SUPPORTED}
 GROUP BY p.exec_cpu, f.fiber_id ORDER BY runs DESC LIMIT 30""",
     ),
     (
         "pass-fibers",
         "How many distinct fibers do deep passes run?",
-        """SELECT distinct_fibers, count(*) AS passes, round(avg(dispatched), 1) AS avg_depth
-FROM dispatch_pass WHERE dispatched > 18 AND quality = 'ok' GROUP BY distinct_fibers ORDER BY distinct_fibers""",
+        f"""SELECT distinct_fibers, count(*) AS passes, round(avg(dispatched), 1) AS avg_depth,
+       group_concat(DISTINCT quality) AS quality
+FROM dispatch_pass WHERE dispatched > 18 AND quality {SUPPORTED} GROUP BY distinct_fibers ORDER BY distinct_fibers""",
     ),
     (
         "ready-p99",
         "Ready-to-run wait per executing CPU: count, p50, p99, max (ns).",
-        """WITH w AS (
+        f"""WITH w AS (
   SELECT r.exec_cpu, w.wait_ns,
          row_number() OVER (PARTITION BY r.exec_cpu ORDER BY w.wait_ns) AS i,
          count(*) OVER (PARTITION BY r.exec_cpu) AS n
-  FROM ready_wait w JOIN fiber_run r USING(run_id) WHERE w.quality = 'ok')
+  FROM ready_wait w JOIN fiber_run r USING(run_id) WHERE w.quality {SUPPORTED})
 SELECT exec_cpu, n,
        max(CASE WHEN i = (n + 1) / 2 THEN wait_ns END) AS p50_ns,
        max(CASE WHEN i = (99 * n + 99) / 100 THEN wait_ns END) AS p99_ns,
@@ -274,9 +301,9 @@ FROM w GROUP BY exec_cpu ORDER BY exec_cpu""",
     (
         "wakers",
         "What woke fiber :fiber before each of its runs (use --fiber CPU:COUNTER)?",
-        """SELECT r.run_id, r.start_ns, r.exec_cpu, r.source, w.wait_ns, w.enqueue_kind,
-       coalesce(wf.label, 'no fiber') AS waker, w.wake_eid IS NOT NULL AS woke_while_suspending,
-       w.quality AS wait_quality, r.end_kind, r.callback_name
+        f"""SELECT r.run_id, r.start_ns, r.exec_cpu, r.source, w.wait_ns, w.enqueue_kind,
+       {WAKER_LABEL} AS waker, w.waker_quality, w.wake_eid IS NOT NULL AS woke_while_suspending,
+       w.quality AS wait_quality, w.holder_quality, r.end_kind, r.callback_name
 FROM fiber f JOIN fiber_run r USING(fiber_id)
 LEFT JOIN ready_wait w USING(run_id) LEFT JOIN fiber wf ON wf.fiber_id = w.waker_fiber_id
 WHERE f.label = :fiber ORDER BY r.run_id LIMIT 50""",
@@ -284,21 +311,22 @@ WHERE f.label = :fiber ORDER BY r.run_id LIMIT 50""",
     (
         "long-waits",
         "The longest ready-to-run waits: what the fiber waited behind on its target CPU, and how the wait ended.",
-        """SELECT w.wait_ns, f.label AS fiber, f.name, w.enqueue_kind, w.target_cpu,
-       coalesce(wf.label, 'no fiber') AS waker, hf.label AS holder, hf.name AS holder_name,
-       h.end_ns - h.start_ns AS holder_run_ns, r.source AS ended_by, r.exec_cpu AS ran_on, r.victim_cpu
+        f"""SELECT w.wait_ns, f.label AS fiber, f.name, w.enqueue_kind, w.target_cpu,
+       {WAKER_LABEL} AS waker, w.waker_quality, hf.label AS holder, hf.name AS holder_name,
+       w.holder_quality, h.end_ns - h.start_ns AS holder_run_ns, r.source AS ended_by, r.exec_cpu AS ran_on,
+       r.victim_cpu, w.quality
 FROM ready_wait w JOIN fiber_run r USING(run_id) JOIN fiber f ON f.fiber_id = w.fiber_id
 LEFT JOIN fiber wf ON wf.fiber_id = w.waker_fiber_id
 LEFT JOIN fiber_run h ON h.run_id = w.holder_run_id LEFT JOIN fiber hf ON hf.fiber_id = h.fiber_id
-WHERE w.quality = 'ok' ORDER BY w.wait_ns DESC LIMIT 30""",
+WHERE w.quality {SUPPORTED} ORDER BY w.wait_ns DESC LIMIT 30""",
     ),
     (
         "wake-pairs",
-        "Which fiber wakes which, and on which CPU (top pairs)?",
-        """SELECT wf.label AS waker, f.label AS wakee, r.exec_cpu, count(*) AS wakes, round(avg(w.wait_ns)) AS avg_wait_ns
+        "Which fiber wakes which, and on which CPU (top pairs of proven wakers)?",
+        f"""SELECT wf.label AS waker, f.label AS wakee, r.exec_cpu, count(*) AS wakes, round(avg(w.wait_ns)) AS avg_wait_ns
 FROM ready_wait w JOIN fiber_run r USING(run_id) JOIN fiber f ON f.fiber_id = w.fiber_id
 JOIN fiber wf ON wf.fiber_id = w.waker_fiber_id
-WHERE w.quality = 'ok'
+WHERE w.quality {SUPPORTED} AND w.waker_quality = 'ok'
 GROUP BY w.waker_fiber_id, w.fiber_id, r.exec_cpu ORDER BY wakes DESC LIMIT 20""",
     ),
     (
@@ -312,26 +340,26 @@ ORDER BY c.ts_ns LIMIT 200""",
     (
         "io-latency",
         "IO latency (enqueue to the drain that saw the CQE) per opcode, and how many CQEs a steal helper drained.",
-        """SELECT opcode, count(*) AS ops, round(avg(latency_ns)) AS avg_ns, max(latency_ns) AS max_ns,
+        f"""SELECT opcode, count(*) AS ops, round(avg(latency_ns)) AS avg_ns, max(latency_ns) AS max_ns,
        sum(completed_by_cpu <> processor) AS drained_by_helper
-FROM io_op WHERE quality = 'ok' GROUP BY opcode ORDER BY ops DESC""",
+FROM io_op WHERE quality {SUPPORTED} GROUP BY opcode ORDER BY ops DESC""",
     ),
     (
         "suspend-reasons",
         "Suspend reasons (callback) by run count and by time off the CPU until the next enqueue.",
-        """SELECT coalesce(r.callback_name, printf('0x%x', r.callback)) AS reason, count(*) AS suspends,
+        f"""SELECT coalesce(r.callback_name, printf('0x%x', r.callback)) AS reason, count(*) AS suspends,
        sum(w.enqueue_ns - r.end_ns) AS off_cpu_ns
 FROM fiber_run r
 LEFT JOIN fiber_run nxt ON nxt.run_id = (SELECT min(run_id) FROM fiber_run x WHERE x.fiber_id = r.fiber_id AND x.run_id > r.run_id)
-LEFT JOIN ready_wait w ON w.run_id = nxt.run_id AND w.quality = 'ok'
+LEFT JOIN ready_wait w ON w.run_id = nxt.run_id AND w.quality {SUPPORTED}
 WHERE r.end_kind = 'switch_out' GROUP BY reason ORDER BY suspends DESC LIMIT 20""",
     ),
     (
         "cpu-time",
         "Per scheduler CPU: time running fibers and time parked, over the span the ring covers.",
-        """WITH span AS (SELECT ring_id, max(ts_ns) - min(ts_ns) AS ns FROM event GROUP BY ring_id),
-run AS (SELECT ring_id, sum(end_ns - start_ns) AS ns FROM fiber_run WHERE quality = 'ok' GROUP BY ring_id),
-park AS (SELECT ring_id, sum(end_ns - start_ns) AS ns FROM park_interval WHERE quality = 'ok' GROUP BY ring_id)
+        f"""WITH span AS (SELECT ring_id, max(ts_ns) - min(ts_ns) AS ns FROM event GROUP BY ring_id),
+run AS (SELECT ring_id, sum(end_ns - start_ns) AS ns FROM fiber_run WHERE quality {SUPPORTED} GROUP BY ring_id),
+park AS (SELECT ring_id, sum(end_ns - start_ns) AS ns FROM park_interval WHERE quality {SUPPORTED} GROUP BY ring_id)
 SELECT g.processor AS cpu, s.ns AS span_ns,
        round(100.0 * coalesce(run.ns, 0) / s.ns, 1) AS fiber_pct,
        round(100.0 * coalesce(park.ns, 0) / s.ns, 1) AS parked_pct
@@ -351,13 +379,19 @@ def _signed(value: int) -> int:
 
 
 def _get_view_names(events: dict[int, Event]) -> dict[int, str]:
-    """The typed view name of each event, ev_<provider>_<event>; a name that two providers of the same name
-    would share gets the event id as suffix."""
+    """The typed view name of each event, ev_<provider>_<event>; a name already taken, case-insensitively as
+    SQLite compares names, gets the event id as suffix, and a further number while that is taken too.
+    """
     names: dict[int, str] = {}
+    taken: set[str] = set()
     for event in sorted(events.values(), key=lambda item: item.id):
-        name = f"ev_{_snake(event.provider)}_{_snake(event.name)}"
-        if name in names.values():
-            name += f"_{event.id}"
+        base = f"ev_{_snake(event.provider)}_{_snake(event.name)}"
+        name = base
+        suffix = 0
+        while name.lower() in taken:
+            suffix += 1
+            name = f"{base}_{event.id}" + (f"_{suffix}" if suffix > 1 else "")
+        taken.add(name.lower())
         names[event.id] = name
     return names
 
@@ -506,6 +540,7 @@ def _write_meta(db: sqlite3.Connection, dump: Dump, facts: Facts, origin: int) -
             ("origin_ns", str(origin)),
             ("records", str(len(dump.records))),
             ("mask_history", mask_history),
+            ("coverage", "known" if facts.coverage.known else "unknown"),
             ("snapshot_ns", _get_offset_ns(dump, dump.snapshot_cycles, origin)),
             ("capture_start_ns", _get_offset_ns(dump, dump.capture_cycles, origin)),
             ("complete_from_ns", _get_offset_ns(dump, facts.complete_from, origin)),
@@ -797,9 +832,9 @@ def _write_facts(db: sqlite3.Connection, facts: Facts, origin: int) -> None:
 
 
 def _get_verdict_links(dump: Dump, facts: Facts) -> list[tuple[int, int]]:
-    """(Grow eid, WindowVerdict eid) of each VOTE grow whose verdict is proven: the one GROW verdict of the
-    same ring and epoch with the same raw cycles and target from + 1, while WindowVerdict was recorded.
-    """
+    """(Grow eid, WindowVerdict eid) of each VOTE grow whose verdict is proven: the one GROW verdict before
+    it in the same ring and epoch, with the same raw cycles and target from + 1, while WindowVerdict was
+    recorded, and a candidate of no other grow. Contradictory input stays unlinked."""
     verdicts: dict[tuple[int, int, int], list[Record]] = {}
     grows: list[Record] = []
     for record in dump.records:
@@ -809,20 +844,27 @@ def _get_verdict_links(dump: Dump, facts: Facts) -> list[tuple[int, int]]:
             verdicts.setdefault(key, []).append(record)
         elif role == "Grow" and format_enum(record, "door") == "VOTE":
             grows.append(record)
-    links: list[tuple[int, int]] = []
+    candidates: dict[int, list[Record]] = {}
+    claims: dict[int, int] = {}
     for grow in grows:
         if facts.coverage.has_gap("verdict", grow.cycles, grow.cycles):
             continue
         matches = [
             verdict
             for verdict in verdicts.get((grow.buffer, grow.epoch, grow.cycles), [])
-            if format_enum(verdict, "action") == "GROW"
+            if verdict.slot < grow.slot
+            and format_enum(verdict, "action") == "GROW"
             and "target" in verdict.event.position
             and verdict.get("target") == grow.get("from") + 1
         ]
-        if len(matches) == 1:
-            links.append((grow.eid, matches[0].eid))
-    return links
+        candidates[grow.eid] = matches
+        for verdict in matches:
+            claims[verdict.eid] = claims.get(verdict.eid, 0) + 1
+    return [
+        (grow_eid, matches[0].eid)
+        for grow_eid, matches in candidates.items()
+        if len(matches) == 1 and claims[matches[0].eid] == 1
+    ]
 
 
 def _write_width_change(db: sqlite3.Connection, dump: Dump, facts: Facts) -> None:

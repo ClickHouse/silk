@@ -248,7 +248,12 @@ def _run_tests():
         saved = dump.read()
     _check(saved[:8] == b"SILKTRC\0", "fiber-trace-save: writes a dump", dump=out)
     (anchor,) = struct.unpack_from("<Q", saved, 72)
-    _check(anchor != 0, "fiber-trace-save: writes the Tracer::dump anchor address", dump=out)
+    anchor_symbol = gdb.execute(f"info symbol {anchor}", to_string=True) if anchor else ""
+    _check(
+        "dump(int" in anchor_symbol,
+        f"fiber-trace-save: writes the address of Tracer::dump(int, Error *) as anchor ({anchor_symbol.strip()})",
+        dump=out,
+    )
     schema_end = saved.index(b"\nend\n", 80) + len(b"\nend\n")
     _check(b"\nmask " in saved[80:schema_end], "fiber-trace-save: writes the group mask history", dump=out)
     _check(b"\nsnapshot " in saved[80:schema_end], "fiber-trace-save: writes the history snapshot", dump=out)
@@ -267,8 +272,17 @@ def _run_tests():
 
     out = gdb.execute("fiber-trace-groups", to_string=True)
     _check("0xffffffffffffffff" in out, "fiber-trace-groups: shows the mask", dump=out)
+    count_before = int(state["maskChangeCount"])
     out = gdb.execute("fiber-trace-groups 0x9", to_string=True)
     _check("0x9" in out, "fiber-trace-groups: sets the mask", dump=out)
+    history = state["maskHistory"]
+    size = history.type.range()[1] + 1
+    change = history[count_before % size]
+    _check(
+        int(state["maskChangeCount"]) == count_before + 1 and int(change["groupMask"]) == 9 and int(change["kind"]) == 0,
+        "fiber-trace-groups: records the change in the tracer's history",
+        dump=out,
+    )
 
 
 # Fiber counts created by gdb-test.cpp.

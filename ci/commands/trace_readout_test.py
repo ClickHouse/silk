@@ -207,12 +207,19 @@ SCHEMA: list[
             )
         ],
     ),
-    # A second provider named Scheduler, whose FiberRun has other argument types.
+    # A second provider named Scheduler on an application page, whose FiberRun has the same signature.
     (
         "Impostor",
         0x3000,
         [(40, "IMPOSTOR")],
-        [("FiberRun", 40, 1, [("fiber", UINT, 1, 0, 64, "")])],
+        [
+            (
+                "FiberRun",
+                40,
+                1,
+                [("fiber", FIBER, 1, 0, 64, ""), ("queue", CPU, 0, 0, 16, "")],
+            )
+        ],
     ),
     # An application event named like a scheduler event, without its arguments, and a plain 16-bit number.
     (
@@ -225,7 +232,11 @@ SCHEMA: list[
                 32,
                 1,
                 [("bytes", UINT, 0, 0, 16, ""), ("owner", FIBER, 1, 0, 64, "")],
-            )
+            ),
+            # Names whose views would collide.
+            ("foo", 32, 1, []),
+            ("foo_4099", 32, 1, []),
+            ("Foo", 32, 1, []),
         ],
     ),
 ]
@@ -648,7 +659,7 @@ def check_synthetic_facts(dump: Dump, facts: Facts) -> None:
             ((0, 9), "ok", [E]),
             ((1, 5), "ok", [C, B]),
             ((1, 13), "ok", [D, D]),
-            ((1, 27), "cut", [H, E, Z, Y]),
+            ((1, 27), "cut", [H, Z, Y]),
         ],
         "dispatch passes have exactly their local runs; a pass across a FIBER-off period is cut",
     )
@@ -661,8 +672,12 @@ def check_synthetic_facts(dump: Dump, facts: Facts) -> None:
         "both runs of a pass share it",
     )
     check(
-        run_e2.pass_record is find(dump, 1, 27),
+        run_z.pass_record is find(dump, 1, 27),
         "a run after the FIBER-off period joins the visible pass",
+    )
+    check(
+        run_e2.source == "unknown" and run_e2.pass_record is None,
+        "a run right after a time FiberSteal was not recorded has an unknown source and no pass",
     )
 
     parks = [
@@ -701,8 +716,8 @@ def check_synthetic_facts(dump: Dump, facts: Facts) -> None:
     check(
         wait_g.waker is None
         and wait_g.waker_quality == "unknown"
-        and wait_g.quality == "cut",
-        "an enqueue after the cut gets no waker, and the waker is unknown",
+        and wait_g.quality == "ok",
+        "an enqueue after the cut gets no waker, the waker is unknown, and the wait itself stays ok",
     )
     check(
         facts.actor[find(dump, 4, 36).eid] is None and run_m.quality == "cut",
@@ -846,6 +861,22 @@ def check_synthetic_readers(dump: Dump, facts: Facts, workdir: str) -> None:
         == (find(dump, 0, 6).eid, 1, None),
         "the index stores the waker of a wake during the suspend callback",
     )
+    check(
+        db.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
+        == ("3",)
+        and db.execute(
+            "SELECT count(*) FROM doc WHERE object = 'verdict_link'"
+        ).fetchone()
+        == (3,),
+        "the index has schema version 3 and documents verdict_link",
+    )
+    check(
+        db.execute(
+            "SELECT count(DISTINCT view) FROM event_type WHERE provider = 'App'"
+        ).fetchone()
+        == (4,),
+        "event names whose views would collide get distinct views",
+    )
     verdicts = db.execute(
         "SELECT verdict_eid FROM width_change WHERE change = 'grow' ORDER BY ts_ns"
     ).fetchall()
@@ -924,6 +955,212 @@ def read_packets(data: bytes) -> "list[dict[int, int]]":
     return packets
 
 
+def read_fields(data: bytes) -> dict[int, list[int | bytes]]:
+    """The fields of one protobuf message: varints as int, length-delimited fields as bytes."""
+    fields: dict[int, list[int | bytes]] = {}
+    offset = 0
+    while offset < len(data):
+        key, offset = read_varint(data, offset)
+        value: int | bytes
+        if key & 7 == 0:
+            value, offset = read_varint(data, offset)
+        elif key & 7 == 1:
+            value = int.from_bytes(data[offset : offset + 8], "little")
+            offset += 8
+        else:
+            length, offset = read_varint(data, offset)
+            value = data[offset : offset + length]
+            offset += length
+        fields.setdefault(key >> 3, []).append(value)
+    return fields
+
+
+def read_slices(data: bytes) -> list[tuple[str, int, int, str]]:
+    """(track name, timestamp, event type, event name) of each track event of a Perfetto trace."""
+    tracks: dict[int, str] = {}
+    events: list[tuple[int, int, int, str]] = []
+    for packet in read_fields(data).get(1, []):
+        assert isinstance(packet, bytes)
+        fields = read_fields(packet)
+        for descriptor in fields.get(60, []):
+            assert isinstance(descriptor, bytes)
+            items = read_fields(descriptor)
+            uuid, name = items[1][0], items[2][0]
+            assert isinstance(uuid, int) and isinstance(name, bytes)
+            tracks[uuid] = name.decode()
+        for body in fields.get(11, []):
+            assert isinstance(body, bytes)
+            items = read_fields(body)
+            timestamp = fields[8][0]
+            kind, track = items[9][0], items[11][0]
+            raw_name = items.get(23, [b""])[0]
+            assert isinstance(timestamp, int) and isinstance(kind, int)
+            assert isinstance(track, int) and isinstance(raw_name, bytes)
+            events.append((track, timestamp, kind, raw_name.decode()))
+    return [(tracks.get(track, ""), ts, kind, name) for track, ts, kind, name in events]
+
+
+def check_perfetto_window(dump: Dump, facts: Facts, workdir: str) -> None:
+    path = os.path.join(workdir, "window.pftrace")
+    selection = Selection(dump, TraceParams(begin=0.28, end=0.29))
+    with open(path, "wb") as stream:
+        _PerfettoExport(dump, facts, selection, PerfettoWriter(stream)).write()
+    with open(path, "rb") as stream:
+        slices = read_slices(stream.read())
+    suspended = [
+        (ts, kind)
+        for track, ts, kind, name in slices
+        if track == f"fiber {format_fiber(D)}" and (name == "suspended" or kind == 2)
+    ]
+    check(
+        suspended == [(1280, 1), (1290, 2)],
+        f"a state slice overlapping the --begin / --end window is clipped to it ({suspended})",
+    )
+
+
+# Fibers of the attribution dump.
+F1, Q1, J, W1, K1, T1, O1 = (make_fiber(3, counter) for counter in range(1, 8))
+FUTURE8, FUTURE9 = 0x7800, 0x7900
+RUN_ID = EVENTS[("Scheduler", "FiberRun")][0]
+
+
+def build_attribution_rings() -> (
+    list[tuple[tuple[int, int, int, int, int, int, int], list[bytes]]]
+):
+    """Rings for the attribution cases: FiberRun off while a run starts on cpu0, a cancel that outlives
+    its suspension, a cancel without its wake, equal-TSC pairs with the end on the lower ring, a wrapped
+    ring with a backdated first record, and VOTE grows with a contradictory verdict."""
+    ring0 = [
+        encode(1000, 0, "ThreadAttach", [10, 0, SCHEDULER], "Trace"),
+        encode(1100, 0, "FiberRun", [F1, 0]),
+        encode(1200, 0, "FiberSwitchOut", [F1, CALLBACK]),
+        encode(1600, 0, "FiberSwitchOut", [W1 + 100, CALLBACK]),
+        encode(1700, 0, "FiberRun", [W1, 0]),
+        encode(1710, 0, "FiberWakeWhileSuspending", [J]),
+        encode(1720, 0, "FiberSwitchOut", [W1, CALLBACK]),
+    ]
+    ring1 = [
+        encode(1000, 1, "ThreadAttach", [11, 1, SCHEDULER], "Trace"),
+        encode(1400, 1, "FiberEnqueue", [Q1, 0, 0, 0]),
+        encode(1650, 1, "FiberRun", [J, 1]),
+        encode(1700, 1, "FiberSwitchOut", [J, CALLBACK]),
+        encode(1715, 1, "FiberSuspendCancel", [J]),
+        encode(1730, 1, "FiberRun", [J, 1]),
+        encode(1740, 1, "FiberSwitchOut", [J, CALLBACK]),
+        encode(1800, 1, "FiberRun", [Q1, 1]),
+        encode(1810, 1, "FiberSwitchOut", [Q1, CALLBACK]),
+        encode(1900, 1, "FiberEnqueue", [J, 1, 1, 0]),
+        encode(2100, 1, "FiberRun", [J, 1]),
+        encode(2110, 1, "FiberSwitchOut", [J, CALLBACK]),
+        encode(2200, 1, "FiberRun", [K1, 1]),
+        encode(2210, 1, "FiberSwitchOut", [K1, CALLBACK]),
+        encode(2220, 1, "FiberSuspendCancel", [K1]),
+        encode(2221, 1, "FiberEnqueue", [K1, 1, 1, 0]),
+        encode(2230, 1, "FiberRun", [K1, 1]),
+        encode(2240, 1, "FiberSwitchOut", [K1, CALLBACK]),
+    ]
+    ring2 = [
+        encode(1000, 2, "ThreadAttach", [12, 2, SCHEDULER], "Trace"),
+        encode(3000, 2, "FiberRun", [T1, 2]),
+        encode(3010, 2, "FiberSwitchOut", [T1, CALLBACK]),
+        encode(3020, 2, "IoComplete", [FUTURE9, 2, 0]),
+        encode(3100, 2, "Grow", [2, 2, 0]),
+        encode(3100, 2, "WindowVerdict", [0, 2, 1, 0, 0, 3, 0, 1, 3]),
+        encode(3200, 2, "WindowVerdict", [0, 4, 1, 0, 0, 3, 0, 1, 5]),
+        encode(3200, 2, "Grow", [4, 2, 0]),
+        encode(3200, 2, "Grow", [4, 2, 0]),
+    ]
+    ring3 = [
+        encode(1000, 3, "ThreadAttach", [13, INVALID_PROCESSOR, EXTERNAL], "Trace"),
+        encode(3000, 3, "FiberEnqueue", [T1, INVALID_PROCESSOR, 2, 1]),
+        encode(3020, 3, "IoEnqueue", [FUTURE9, 2, 1, 3]),
+        encode(3700, 3, "IoEnqueue", [FUTURE8, 3, 1, 4]),
+        encode(3800, 3, "IoComplete", [FUTURE8, 3, 0]),
+        encode(4500, 3, "FiberEnqueue", [O1, INVALID_PROCESSOR, 2, 1]),
+    ]
+    # Wrapped: the first retained record is stamped 3500, a later one steps back by 400.
+    ring4 = [
+        encode(3500, 4, "IoComplete", [1, F1], "App"),
+        encode(4000, 4, "IoComplete", [2, F1], "App"),
+        encode(3600, 4, "IoComplete", [3, F1], "App"),
+        encode(4100, 4, "IoComplete", [4, F1], "App"),
+    ]
+
+    def flatten(records: list[list[bytes]]) -> list[bytes]:
+        return [slot for record in records for slot in record]
+
+    return [
+        ((0, 64, 0, 10, 0, SCHEDULER, 0), flatten(ring0)),
+        ((0, 64, 0, 11, 1, SCHEDULER, 0), flatten(ring1)),
+        ((0, 64, 0, 12, 2, SCHEDULER, 0), flatten(ring2)),
+        ((0, 64, 0, 13, INVALID_PROCESSOR, EXTERNAL, 0), flatten(ring3)),
+        ((10, 4, 0, 14, 4, SCHEDULER, 10), flatten(ring4)),
+    ]
+
+
+def check_attribution(workdir: str) -> None:
+    path = os.path.join(workdir, "attribution.trace")
+    lines = [
+        f"mask 0 {ALL_GROUPS}",
+        f"switch 1300 {RUN_ID} 0",
+        f"switch 1500 {RUN_ID} 1",
+        "snapshot 5000",
+    ]
+    write_dump(path, build_attribution_rings(), lines)
+    dump = read_dump(path)
+    facts = build_facts(dump)
+    waits = {
+        (wait.run.record.buffer, wait.run.record.slot): wait
+        for wait in facts.ready_waits
+    }
+    runs = {(run.record.buffer, run.record.slot): run for run in facts.runs}
+    check(
+        waits[(1, 7)].holder is None and waits[(1, 7)].holder_quality == "unknown",
+        "an enqueue while the target CPU runs a run it did not record has an unknown holder",
+    )
+    wait_j = waits[(1, 10)]
+    check(
+        wait_j.wake is None and wait_j.waker is None and wait_j.waker_quality == "ok",
+        "a cancel expires at the run of its fiber: a later ordinary enqueue does not inherit its wake",
+    )
+    check(
+        waits[(1, 16)].waker_quality == "unknown",
+        "a cancelled suspension without its wake has an unknown waker",
+    )
+    check(
+        waits[(2, 1)].quality == "ambiguous",
+        "an equal-TSC enqueue on a higher ring pairs with the run as ambiguous",
+    )
+    io = {(op.enqueue.buffer, op.enqueue.slot): op for op in facts.io_ops}
+    check(
+        io[(3, 2)].complete is not None and io[(3, 2)].quality == "ambiguous",
+        "an equal-TSC IO completion on a lower ring pairs as ambiguous",
+    )
+    check(
+        facts.complete_from == 3900 and io[(3, 3)].quality == "ambiguous",
+        f"a backdated first record widens the lost-history bound ({facts.complete_from})",
+    )
+    states = _get_fiber_states(dump, facts, Selection(dump, TraceParams()))
+    ready = [
+        (item.start_ns, item.end_ns) for item in states[O1] if item.name == "ready"
+    ]
+    check(
+        ready == [(4500, 4500)],
+        f"a fiber still queued at the end of the dump has a ready state ({ready})",
+    )
+    check(runs[(0, 4)].source == "local", "the run after the unseen one is local")
+    index_path = os.path.join(workdir, "attribution.sqlite")
+    build_index(dump, index_path)
+    db = sqlite3.connect(index_path)
+    verdicts = db.execute(
+        "SELECT verdict_eid FROM width_change WHERE change = 'grow' ORDER BY change_eid"
+    ).fetchall()
+    check(
+        verdicts == [(None,)] * 3,
+        f"a verdict after its grow, or one two grows claim, is not linked ({verdicts})",
+    )
+
+
 def check_robust_decoding(workdir: str) -> None:
     path = os.path.join(workdir, "bad.trace")
     rings = build_synthetic_rings()
@@ -975,9 +1212,31 @@ def check_robust_decoding(workdir: str) -> None:
     check(
         not facts.coverage.known
         and not facts.coverage.has_gaps
-        and facts.runs[0].quality == "ok",
-        "a dump without a history has unknown coverage and counts every group as on",
+        and facts.runs[0].quality == "unproven"
+        and "ok" not in {wait.quality for wait in facts.ready_waits},
+        "a dump without a history has unknown coverage: every group counts as on, and no fact is ok",
     )
+    attach = find(dump, 0, 0)
+    check(
+        format_value(attach.event.args[attach.event.position["processor"]], 1024)
+        == "-",
+        "a dump without the cpu type treats ThreadAttach.processor as a processor number",
+    )
+    for name, extra in (
+        ("no snapshot", [f"mask 0 {ALL_GROUPS}"]),
+        (
+            "disabled-overflow",
+            [f"mask 0 {ALL_GROUPS}", "disabled-overflow", "snapshot 2500"],
+        ),
+    ):
+        variant_path = os.path.join(workdir, "variant.trace")
+        write_dump(variant_path, rings, extra)
+        variant = build_facts(read_dump(variant_path))
+        check(
+            not variant.coverage.known
+            and "ok" not in {run.quality for run in variant.runs},
+            f"a dump with {name} has unknown event coverage, and its facts are not ok",
+        )
     anchored_path = os.path.join(workdir, "anchored.trace")
     write_dump(anchored_path, rings, [], dump_anchor_ns=6000)
     anchored = read_dump(anchored_path)
@@ -996,6 +1255,8 @@ def check_synthetic(workdir: str) -> None:
     facts = build_facts(dump)
     check_synthetic_facts(dump, facts)
     check_synthetic_readers(dump, facts, workdir)
+    check_perfetto_window(dump, facts, workdir)
+    check_attribution(workdir)
     check_robust_decoding(workdir)
 
 

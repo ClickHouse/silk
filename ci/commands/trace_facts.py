@@ -2,13 +2,15 @@
 
 Ring-local facts (fiber runs and the record actors, dispatch passes, parks) come from each ring in slot
 order. Cross-ring facts (ready waits with their waker and holder, IO operations, ready queue lengths) come
-from all records in (cycles, ring, slot) order; raw cycles decide, and a cross-ring tie is ambiguous. The
-change history of the dump bounds every fact: a fact that spans a period its group was off, an event switch
-change, or a time the history does not cover is cut, not invented. A pair that starts before every ring
-retains its records is ambiguous: a lost record may have come between.
+from all records in (cycles, ring, slot) order; raw cycles decide, records with equal cycles are taken as
+one group, and a cross-ring tie is ambiguous. The change history of the dump bounds every fact: a fact that
+spans a time a group or an event it needs was off, or a time the history does not cover, is cut, not
+invented. A pair that starts before every ring retains its records is ambiguous: a lost record may have
+come between. In a dump whose coverage is not known at all, a fact the records support is unproven.
 """
 
 import bisect
+import copy
 import re
 from dataclasses import dataclass, field
 
@@ -24,16 +26,30 @@ from ci.commands.trace import (
 
 NEVER = 1 << 64
 
-# What each kind of fact needs recorded: Scheduler groups and Scheduler events.
+# What each kind of fact needs recorded: Scheduler groups and Scheduler events. run: a run and the actor of
+# the records during it; wait: the pairing of an enqueue with the next run; wake: the waker of a wake during
+# the suspend callback; steal: the source of a run and its pass membership.
 REQUIREMENTS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     "run": (("FIBER",), ("FiberRun", "FiberSwitchOut", "FiberStop")),
-    "wait": (("FIBER",), ("FiberRun", "FiberSwitchOut", "FiberStop", "FiberEnqueue")),
+    "wait": (("FIBER",), ("FiberRun", "FiberEnqueue")),
     "wake": (("FIBER",), ("FiberWakeWhileSuspending", "FiberSuspendCancel")),
+    "steal": (("FIBER",), ("FiberSteal",)),
     "pass": (("SCHED",), ("DispatchPass",)),
     "park": (("SCHED",), ("Park", "Unpark")),
     "io": (("IO",), ("IoEnqueue", "IoComplete")),
     "verdict": (("WIDTH",), ("WindowVerdict",)),
 }
+
+# The order of the records of one ring-crossing group with equal cycles: the start of a pair before its end,
+# so the pair is found and marked ambiguous whatever the ring numbers.
+TIE_ORDER = {
+    "FiberWakeWhileSuspending": 0,
+    "FiberSwitchOut": 0,
+    "FiberEnqueue": 0,
+    "IoEnqueue": 0,
+    "FiberSuspendCancel": 1,
+}
+TIE_ORDER_LAST = 2
 
 
 def _merge_intervals(intervals: list[tuple[int, int]]) -> tuple[list[int], list[int]]:
@@ -47,6 +63,12 @@ def _merge_intervals(intervals: list[tuple[int, int]]) -> tuple[list[int], list[
         starts.append(start)
         ends.append(end)
     return starts, ends
+
+
+def _is_inside(intervals: tuple[list[int], list[int]], cycles: int) -> bool:
+    starts, ends = intervals
+    index = bisect.bisect_right(starts, cycles) - 1
+    return index >= 0 and ends[index] > cycles
 
 
 def _get_group_off(dump: Dump, bit: int) -> list[tuple[int, int]]:
@@ -89,11 +111,17 @@ def _get_event_off(dump: Dump, event_id: int) -> list[tuple[int, int]]:
 class Coverage:
     """The cycles at which each kind of fact is not proven recorded: a group or an event switch it needs was
     off (REQUIREMENTS), the time before the first entry of a change history that may have lost older entries,
-    or the time after the snapshot. known is False for a dump without a history: it proves nothing, and
-    every group and event counts as on."""
+    or the time after the snapshot, the configuration horizon. end is that horizon, else the end of the dump.
+    known is False when the dump proves nothing about the events: no change history, no snapshot (a binary
+    or a gdb save without event switch history), or more disabled events than the dump lists; then every
+    group and event counts as on, and the facts the records support are unproven."""
 
     def __init__(self, dump: Dump) -> None:
-        self.known = dump.history_entries > 0
+        self.known = (
+            dump.history_entries > 0
+            and dump.snapshot_cycles > 0
+            and not dump.disabled_overflow
+        )
         shared: list[tuple[int, int]] = []
         entries = [cycles for cycles, _ in dump.mask_history]
         entries += [cycles for cycles, _, _ in dump.event_switches]
@@ -101,8 +129,7 @@ class Coverage:
             shared.append((0, min(entries)))
         if dump.snapshot_cycles:
             shared.append((dump.snapshot_cycles + 1, NEVER))
-        # The end of the time the facts can be proven in: the snapshot, else the end of the dump.
-        self.end = min(dump.end_cycles, dump.snapshot_cycles or NEVER)
+        self.end = dump.snapshot_cycles or dump.end_cycles
         event_ids = {
             event.role: event.id
             for event in dump.events.values()
@@ -133,6 +160,11 @@ class Coverage:
         index = bisect.bisect_right(starts, end) - 1
         return index >= 0 and ends[index] > begin
 
+    def has_gap_until_end(self, requirement: str, cycles: int) -> bool:
+        """True when requirement is not proven recorded from cycles to the configuration horizon, or at
+        cycles itself when it is past the horizon."""
+        return self.has_gap(requirement, cycles, max(cycles, self.end))
+
     def get_gap_start(self, requirement: str, begin: int, end: int) -> int | None:
         """The first cycles of [begin, end] at which requirement is not proven recorded, or None."""
         starts, ends = self.off[requirement]
@@ -146,10 +178,12 @@ class Coverage:
 
 @dataclass(slots=True, eq=False)
 class Run:
-    """A run of a fiber: FiberRun to FiberSwitchOut or FiberStop in the same ring. quality is ok, right_open
-    (the dump ends inside it) or cut (FIBER was not proven recorded, or the ring changed owner, during it: its
-    end is unknown); last is the last record of the ring written during it. migrated is True when the
-    previous scheduler run of the fiber in the dump ran on another CPU."""
+    """A run of a fiber: FiberRun to FiberSwitchOut or FiberStop in the same ring. quality is ok, unproven,
+    right_open (the dump ends inside it) or cut (a run event or FIBER was not proven recorded, or the ring
+    changed owner, during it: its end is unknown); last is the last record of the ring written during it.
+    source is local, steal, the kind of a non-scheduler owner, or unknown when the owner is unknown or a
+    steal would not have been recorded. migrated is True when the previous scheduler run of the fiber in the
+    dump ran on another CPU."""
 
     record: Record
     fiber: int
@@ -168,13 +202,14 @@ class Run:
 @dataclass(slots=True, eq=False)
 class ReadyWait:
     """A run with a known enqueue: the FiberEnqueue before it of the same fiber. waker is the run that
-    caused the wake: for an enqueue after a FiberSuspendCancel, the run of the FiberWakeWhileSuspending of
-    that suspension; else actor, the run that wrote the enqueue. quality is ok; cut when FIBER was not proven
-    recorded between the enqueue and the run; ambiguous when a lost record or an equal TSC across rings may
-    belong between them. holder_quality is ok (holder is the run on the target CPU, or None for an idle CPU),
-    unknown (the target ring or the coverage does not show that time) or ambiguous (equal TSC or overlapping
-    runs). waker_quality is ok, or unknown when the run that wrote the enqueue or the wake is not known
-    (a run cut before it) or the wake events were not proven recorded during the suspension.
+    caused the wake: for an enqueue right after a FiberSuspendCancel in its ring, the run of the
+    FiberWakeWhileSuspending of that suspension; else actor, the run that wrote the enqueue. quality is ok,
+    unproven, cut (FiberEnqueue, FiberRun or FIBER was not proven recorded between the enqueue and the run)
+    or ambiguous (a lost record or an equal TSC across rings may belong between them). holder_quality is ok
+    (holder is the run on the target CPU, or None for an idle CPU), unknown (the target ring, its actor, or
+    the coverage does not show that time) or ambiguous (equal TSC or overlapping runs). waker_quality is ok,
+    or unknown when the run that wrote the enqueue or the wake is not known, the wake of a cancelled
+    suspension is missing, or the wake events were not proven recorded during the suspension.
     """
 
     run: Run
@@ -193,9 +228,9 @@ class ReadyWait:
 @dataclass(slots=True, eq=False)
 class DispatchPass:
     """A handleReadyQueue pass closed by a DispatchPass record, with the local runs of its ring since the
-    previous one. quality is ok when members match dispatched, left_open for the first pass of a ring that
-    lost older records, cut when FIBER or SCHED was not proven recorded during it, mismatch otherwise.
-    """
+    previous one. quality is ok or unproven when members match dispatched, left_open for the first pass of a
+    ring that lost older records, cut when a run, steal or pass event or group was not proven recorded during
+    it, mismatch otherwise."""
 
     record: Record
     epoch: RingEpoch
@@ -206,9 +241,9 @@ class DispatchPass:
 
 @dataclass(slots=True, eq=False)
 class Park:
-    """A park of a scheduler thread: Park to Unpark in the same ring. quality is ok, right_open (the ring
-    ends inside it) or cut (SCHED was not proven recorded, the ring changed owner, or another Park came
-    first)."""
+    """A park of a scheduler thread: Park to Unpark in the same ring. quality is ok, unproven, right_open
+    (the ring ends inside it) or cut (Park, Unpark or SCHED was not proven recorded, the ring changed owner,
+    or another Park came first)."""
 
     record: Record
     epoch: RingEpoch
@@ -219,10 +254,10 @@ class Park:
 
 @dataclass(slots=True, eq=False)
 class IoOp:
-    """An IoEnqueue and the IoComplete of the same (future, processor) after it. quality is ok; right_open
-    (no completion in the dump); ambiguous (a later IoEnqueue reused the key first, a lost record may belong
-    between the enqueue and the completion, or the two have equal TSC values in different rings); cut (IO
-    was not proven recorded between them)."""
+    """An IoEnqueue and the IoComplete of the same (future, processor) after it. quality is ok; unproven;
+    right_open (no completion in the dump); ambiguous (a later IoEnqueue reused the key first, a lost record
+    may belong after the enqueue, or the enqueue and the completion have equal TSC values in different
+    rings); cut (IoEnqueue, IoComplete or IO was not proven recorded between them)."""
 
     enqueue: Record
     future: int
@@ -235,19 +270,22 @@ class IoOp:
 @dataclass
 class Facts:
     """The reconstruction of one dump. actor[eid] is the run during which record eid was written in its
-    ring; actor_unknown holds the eids whose actor is unknown, not none: after a run was cut, and at the
-    start of a ring that lost older records, until the next run starts. complete_from is the TSC from which
-    no ring has lost records."""
+    ring; actor_unknown holds the eids whose actor is unknown, not none, and unknown_actor the cycles of
+    each ring where it is: after a run was cut, and at the start of a ring that lost older records, until
+    the next run starts or the unseen run ends. complete_from is the TSC up to which a ring may have lost
+    records. open_enqueues are the enqueues no run followed in the dump."""
 
     coverage: Coverage
     actor: list[Run | None]
     complete_from: int = 0
     actor_unknown: set[int] = field(default_factory=set)
+    unknown_actor: dict[int, tuple[list[int], list[int]]] = field(default_factory=dict)
     runs: list[Run] = field(default_factory=list)
     run_by_eid: dict[int, Run] = field(default_factory=dict)
     run_by_steal: dict[int, Run] = field(default_factory=dict)
     cancel_by_enqueue: dict[int, Record] = field(default_factory=dict)
     ready_waits: list[ReadyWait] = field(default_factory=list)
+    open_enqueues: list[Record] = field(default_factory=list)
     passes: list[DispatchPass] = field(default_factory=list)
     parks: list[Park] = field(default_factory=list)
     io_ops: list[IoOp] = field(default_factory=list)
@@ -269,140 +307,184 @@ def _close_open_park(park: Park | None) -> None:
         park.quality = "cut"
 
 
+class _RingWalk:
+    """The ring-local state of _walk_ring."""
+
+    def __init__(self, facts: Facts, lost_history: bool) -> None:
+        self.facts = facts
+        self.current: Run | None = None
+        self.steals: dict[int, Record] = {}
+        self.cancels: dict[int, Record] = {}
+        self.members: list[Run] = []
+        self.pass_cut = False
+        self.pass_left_open = False
+        self.park: Park | None = None
+        self.actor_known = not lost_history
+        self.unknown_since = 0
+        self.unknown_intervals: list[tuple[int, int]] = []
+
+    def lose_actor(self, cycles: int) -> None:
+        """The run of the ring from cycles on is not known."""
+        if self.current is not None:
+            _close_open_run(self.current)
+            self.current = None
+        if self.actor_known:
+            self.actor_known = False
+            self.unknown_since = cycles
+
+    def know_actor(self, cycles: int) -> None:
+        if not self.actor_known:
+            self.unknown_intervals.append((self.unknown_since, cycles))
+            self.actor_known = True
+
+
 def _walk_ring(
-    facts: Facts, dump: Dump, lost_history: bool, records: list[Record]
+    facts: Facts, dump: Dump, ring: int, lost_history: bool, records: list[Record]
 ) -> None:
     """Runs, actors, dispatch passes and parks of one ring, in slot order."""
     coverage = facts.coverage
     has_gaps = coverage.has_gaps
     actor = facts.actor
-    current: Run | None = None
-    steals: dict[int, Record] = {}
-    cancels: dict[int, Record] = {}
-    members: list[Run] = []
-    pass_cut = False
-    pass_left_open = False
-    park: Park | None = None
+    walk = _RingWalk(facts, lost_history)
     epoch: RingEpoch | None = None
-    actor_known = not lost_history
     last_cycles = records[0].cycles if records else 0
+    previous_cycles = last_cycles
     for record in records:
+        cycles = record.cycles
         if epoch is None or record.epoch != epoch.epoch_id:
             # A new owner: nothing open in the ring continues across the attach.
-            if current is not None:
-                actor_known = False
-            _close_open_run(current)
-            _close_open_park(park)
-            current = None
-            park = None
-            steals.clear()
-            cancels.clear()
-            members = []
-            pass_cut = False
-            pass_left_open = epoch is None and lost_history
+            if walk.current is not None:
+                walk.lose_actor(cycles)
+            _close_open_park(walk.park)
+            walk.park = None
+            walk.steals.clear()
+            walk.cancels.clear()
+            walk.members = []
+            walk.pass_cut = False
+            walk.pass_left_open = epoch is None and lost_history
             epoch = dump.epochs[record.epoch]
-        cycles = record.cycles
         if has_gaps:
             if coverage.has_gap("run", last_cycles, cycles):
-                _close_open_run(current)
-                current = None
-                actor_known = False
-                steals.clear()
-                cancels.clear()
-                pass_cut = True
+                gap = coverage.get_gap_start("run", last_cycles, cycles)
+                walk.lose_actor(gap if gap is not None else cycles)
+                walk.steals.clear()
+                walk.cancels.clear()
+                walk.pass_cut = True
+            if coverage.has_gap("wake", last_cycles, cycles):
+                walk.cancels.clear()
+            if coverage.has_gap("steal", last_cycles, cycles):
+                walk.steals.clear()
             if coverage.has_gap("pass", last_cycles, cycles):
                 # The DispatchPass of these runs may be lost: they belong to no visible pass.
-                members = []
-                pass_cut = True
+                walk.members = []
+                walk.pass_cut = True
             if coverage.has_gap("park", last_cycles, cycles):
-                _close_open_park(park)
-                park = None
+                _close_open_park(walk.park)
+                walk.park = None
             last_cycles = max(last_cycles, cycles)
 
         role = record.event.role
         if role == "FiberRun":
-            _close_open_run(current)
-            actor_known = True
+            _close_open_run(walk.current)
+            walk.know_actor(cycles)
             fiber = record.get("fiber")
-            steal = steals.pop(fiber, None)
+            walk.cancels.pop(fiber, None)
+            steal = walk.steals.pop(fiber, None)
             victim: int | None = None
             if steal is not None:
                 source = "steal"
                 victim = _get_processor(steal, "victim")
-            elif epoch.kind == "scheduler":
-                source = "local"
+            elif epoch.quality != "ok":
+                source = "unknown"
+            elif epoch.kind != "scheduler":
+                source = epoch.kind
+            elif has_gaps and coverage.has_gap("steal", previous_cycles, cycles):
+                # A steal right before this run would not have been recorded.
+                source = "unknown"
+                walk.pass_cut = True
             else:
-                source = epoch.kind if epoch.quality == "ok" else "unknown"
-            current = Run(record, fiber, epoch, source, victim, record, steal)
-            facts.runs.append(current)
-            facts.run_by_eid[record.eid] = current
+                source = "local"
+            walk.current = Run(record, fiber, epoch, source, victim, record, steal)
+            facts.runs.append(walk.current)
+            facts.run_by_eid[record.eid] = walk.current
             if steal is not None:
-                facts.run_by_steal[steal.eid] = current
+                facts.run_by_steal[steal.eid] = walk.current
             if source == "local":
-                members.append(current)
+                walk.members.append(walk.current)
+        current = walk.current
         actor[record.eid] = current
         if current is not None:
             current.last = record
-        elif not actor_known:
+        elif not walk.actor_known:
             facts.actor_unknown.add(record.eid)
-        if park is not None:
-            park.last = record
+        if walk.park is not None:
+            walk.park.last = record
+        previous_cycles = cycles
 
         if role in ("FiberSwitchOut", "FiberStop"):
-            if current is not None and current.fiber == record.get("fiber"):
+            fiber = record.get("fiber")
+            walk.cancels.pop(fiber, None)
+            if current is not None and current.fiber == fiber:
                 current.end = record
                 current.quality = "ok"
-                current = None
-                actor_known = True
+                walk.current = None
+            elif current is None:
+                # The end of a run the ring did not show: the thread is idle after it.
+                walk.know_actor(cycles)
         elif role == "FiberSteal":
-            steals[record.get("fiber")] = record
+            walk.steals[record.get("fiber")] = record
         elif role == "FiberSuspendCancel":
-            cancels[record.get("fiber")] = record
+            walk.cancels[record.get("fiber")] = record
         elif role == "FiberEnqueue":
-            cancel = cancels.pop(record.get("fiber"), None)
+            cancel = walk.cancels.pop(record.get("fiber"), None)
             if cancel is not None:
                 facts.cancel_by_enqueue[record.eid] = cancel
         elif role == "DispatchPass":
-            dispatched = record.get("dispatched")
-            if pass_cut:
-                quality = "cut"
-            elif len(members) == dispatched:
-                quality = "ok"
-            elif pass_left_open:
-                quality = "left_open"
-            else:
-                quality = "mismatch"
-            facts.passes.append(
-                DispatchPass(record, epoch, dispatched, members, quality)
-            )
-            for member in members:
-                member.pass_record = record
-            members = []
-            pass_cut = False
-            pass_left_open = False
+            _add_pass(facts, walk, record, epoch)
         elif role == "Park":
-            _close_open_park(park)
-            park = Park(record, epoch, record)
-            facts.parks.append(park)
-        elif role == "Unpark" and park is not None:
-            park.end = record
-            park.quality = "ok"
-            park = None
+            _close_open_park(walk.park)
+            walk.park = Park(record, epoch, record)
+            facts.parks.append(walk.park)
+        elif role == "Unpark" and walk.park is not None:
+            walk.park.end = record
+            walk.park.quality = "ok"
+            walk.park = None
 
-    end_cycles = coverage.end
-    if current is not None:
-        cut = has_gaps and coverage.has_gap("run", current.last.cycles, end_cycles)
-        current.quality = "cut" if cut else "right_open"
-    if park is not None:
-        cut = has_gaps and coverage.has_gap("park", park.last.cycles, end_cycles)
-        park.quality = "cut" if cut else "right_open"
+    if walk.current is not None:
+        cut = has_gaps and coverage.has_gap_until_end("run", walk.current.last.cycles)
+        walk.current.quality = "cut" if cut else "right_open"
+    if walk.park is not None:
+        cut = has_gaps and coverage.has_gap_until_end("park", walk.park.last.cycles)
+        walk.park.quality = "cut" if cut else "right_open"
+    if not walk.actor_known:
+        walk.unknown_intervals.append((walk.unknown_since, NEVER))
+    facts.unknown_actor[ring] = _merge_intervals(walk.unknown_intervals)
+
+
+def _add_pass(facts: Facts, walk: _RingWalk, record: Record, epoch: RingEpoch) -> None:
+    dispatched = record.get("dispatched")
+    if walk.pass_cut:
+        quality = "cut"
+    elif len(walk.members) == dispatched:
+        quality = "ok"
+    elif walk.pass_left_open:
+        quality = "left_open"
+    else:
+        quality = "mismatch"
+    facts.passes.append(DispatchPass(record, epoch, dispatched, walk.members, quality))
+    for member in walk.members:
+        member.pass_record = record
+    walk.members = []
+    walk.pass_cut = False
+    walk.pass_left_open = False
 
 
 class _QueueLengths:
     """An estimate of each CPU's ready queue length from the enqueues and dequeues seen. It starts at zero
-    only in a dump where no ring lost records; otherwise every length is unknown (None). Enqueue and run
-    timestamps do not order exactly against the queue operations, so the length is an estimate; a dequeue
-    from a queue counted empty, and a FIBER gap, make it unknown for good."""
+    only in a dump with known coverage where no ring lost records, before the capture start included;
+    otherwise every length is unknown (None). Enqueue and run timestamps do not order exactly against the
+    queue operations, so the length is an estimate; a dequeue from a queue counted empty, and a gap in the
+    wait or steal coverage, make it unknown for good."""
 
     def __init__(self, known: bool) -> None:
         self.known = known
@@ -438,156 +520,256 @@ def _is_tie(left: Record, right: Record) -> bool:
     return left.cycles == right.cycles
 
 
-def _pair_across_rings(facts: Facts, dump: Dump) -> None:
-    """Ready waits, IO operations and queue lengths, in (cycles, ring, slot) order."""
-    coverage = facts.coverage
-    has_gaps = coverage.has_gaps
-    actor = facts.actor
-    complete_from = facts.complete_from
-    pending: dict[int, tuple[Record, Record | None, Record | None, str]] = {}
-    wakes: dict[int, Record] = {}
-    cancel_wakes: dict[int, Record] = {}
-    switch_outs: dict[int, Record] = {}
-    open_ios: dict[tuple[int, int], IoOp] = {}
-    first_cycles = dump.records[0].cycles if dump.records else 0
-    lengths = _QueueLengths(
-        not complete_from and not coverage.has_gap("wait", first_cycles, first_cycles)
-    )
-    last_cycles = first_cycles
-    for record in dump.records:
-        role = record.event.role
-        if not role:
-            continue
-        cycles = record.cycles
-        if has_gaps:
-            if coverage.has_gap("wait", last_cycles, cycles):
-                lengths.forget()
-            last_cycles = max(last_cycles, cycles)
+def _order_tie_group(group: list[Record]) -> list[Record]:
+    """The records of one group with equal cycles: each ring in slot order, and across rings the start of a
+    pair (TIE_ORDER) before its end."""
+    rings: dict[int, list[Record]] = {}
+    for record in group:
+        rings.setdefault(record.buffer, []).append(record)
+    heads = {ring: 0 for ring in rings}
+    ordered: list[Record] = []
+    while len(ordered) < len(group):
+        ring = min(
+            (ring for ring, index in heads.items() if index < len(rings[ring])),
+            key=lambda ring: (
+                TIE_ORDER.get(rings[ring][heads[ring]].event.role, TIE_ORDER_LAST),
+                ring,
+            ),
+        )
+        ordered.append(rings[ring][heads[ring]])
+        heads[ring] += 1
+    return ordered
 
+
+def _get_role_groups(records: list[Record]) -> list[list[Record]]:
+    """The records with a role in (cycles, ring, slot) order, a ring-crossing group of equal cycles ordered
+    by _order_tie_group."""
+    groups: list[list[Record]] = []
+    for record in records:
+        if not record.event.role:
+            continue
+        if groups and groups[-1][0].cycles == record.cycles:
+            groups[-1].append(record)
+        else:
+            groups.append([record])
+    for index, group in enumerate(groups):
+        if len(group) > 1 and len({record.buffer for record in group}) > 1:
+            groups[index] = _order_tie_group(group)
+    return groups
+
+
+class _Pairing:
+    """The cross-ring state of _pair_across_rings."""
+
+    def __init__(self, facts: Facts, dump: Dump) -> None:
+        self.facts = facts
+        self.coverage = facts.coverage
+        self.pending: dict[int, tuple[Record, Record | None, Record | None, str]] = {}
+        self.wakes: dict[int, Record] = {}
+        self.open_cancels: dict[int, tuple[Record, Record | None]] = {}
+        self.switch_outs: dict[int, Record] = {}
+        self.open_ios: dict[tuple[int, int], IoOp] = {}
+        lost = any(buffer.has_lost_history() for buffer in dump.buffers)
+        first_cycles = dump.records[0].cycles if dump.records else 0
+        self.lengths = _QueueLengths(
+            self.coverage.known
+            and not lost
+            and not self.coverage.has_gap("wait", first_cycles, first_cycles)
+            and not self.coverage.has_gap("steal", first_cycles, first_cycles)
+        )
+
+    def is_retained(self, record: Record) -> bool:
+        """True when no ring may have lost a record after this one."""
+        return record.cycles > self.facts.complete_from
+
+    def get_waker_quality(
+        self,
+        enqueue: Record,
+        cancel: Record | None,
+        episode: tuple[Record, Record | None] | None,
+        switch_out: Record | None,
+    ) -> tuple[Record | None, str]:
+        """The wake of an enqueue and the waker quality."""
+        coverage = self.coverage
+        facts = self.facts
+        if cancel is not None:
+            if episode is None or episode[0] is not cancel or episode[1] is None:
+                return None, "unknown"
+            wake = episode[1]
+            if (
+                wake.eid in facts.actor_unknown
+                or not self.is_retained(wake)
+                or _is_tie(wake, cancel)
+                or coverage.has_gap("wake", wake.cycles, enqueue.cycles)
+            ):
+                return wake, "unknown"
+            return wake, "ok"
+        if enqueue.eid in facts.actor_unknown:
+            return None, "unknown"
+        if facts.actor[enqueue.eid] is None:
+            # A deferred enqueue whose cancel or wake was not recorded would look like this one.
+            since = switch_out.cycles if switch_out is not None else enqueue.cycles
+            if coverage.has_gap("wake", since, enqueue.cycles):
+                return None, "unknown"
+        return None, "ok"
+
+    def take(self, record: Record) -> None:
+        role = record.event.role
         if role == "FiberEnqueue":
-            fiber = record.get("fiber")
-            # A wake during the suspend callback belongs to the suspension its FiberSuspendCancel ends;
-            # an ordinary enqueue expires an earlier wake.
-            cancel = facts.cancel_by_enqueue.get(record.eid)
-            wake = cancel_wakes.pop(cancel.eid, None) if cancel is not None else None
-            wakes.pop(fiber, None)
-            if (
-                wake is not None
-                and has_gaps
-                and coverage.has_gap("wake", wake.cycles, cycles)
-            ):
-                wake = None
-            switch_out = switch_outs.pop(fiber, None)
-            if (
-                switch_out is not None
-                and has_gaps
-                and coverage.has_gap("wait", switch_out.cycles, cycles)
-            ):
-                switch_out = None
-            if wake is not None:
-                waker_known = wake.eid not in facts.actor_unknown
-            elif cancel is not None:
-                since = switch_out.cycles if switch_out is not None else cancel.cycles
-                waker_known = not coverage.has_gap("wake", since, cancel.cycles)
-            else:
-                waker_known = record.eid not in facts.actor_unknown
-            pending[fiber] = (
-                record,
-                wake,
-                switch_out,
-                "ok" if waker_known else "unknown",
-            )
-            target = _get_processor(record, "target")
-            if target is not None:
-                lengths.enqueue(target)
+            self.take_enqueue(record)
         elif role == "FiberWakeWhileSuspending":
-            wakes[record.get("fiber")] = record
+            self.wakes[record.get("fiber")] = record
         elif role == "FiberSuspendCancel":
-            wake = wakes.pop(record.get("fiber"), None)
-            if wake is not None:
-                cancel_wakes[record.eid] = wake
+            fiber = record.get("fiber")
+            self.open_cancels[fiber] = (record, self.wakes.pop(fiber, None))
         elif role == "FiberSwitchOut":
-            switch_outs[record.get("fiber")] = record
+            fiber = record.get("fiber")
+            self.switch_outs[fiber] = record
+            self.open_cancels.pop(fiber, None)
         elif role == "FiberSteal":
             victim = _get_processor(record, "victim")
-            length = lengths.dequeue(victim) if victim is not None else None
-            stolen = facts.run_by_steal.get(record.eid)
+            length = self.lengths.dequeue(victim) if victim is not None else None
+            stolen = self.facts.run_by_steal.get(record.eid)
             if stolen is not None:
                 stolen.queue_length = length
         elif role == "FiberRun":
-            run = facts.run_by_eid[record.eid]
-            entry = pending.pop(run.fiber, None)
-            target = None
-            if entry is not None:
-                enqueue, wake, switch_out, waker_quality = entry
-                target = _get_processor(enqueue, "target")
-                enqueue_actor = actor[enqueue.eid]
-                if has_gaps and coverage.has_gap("wait", enqueue.cycles, cycles):
-                    quality = "cut"
-                elif enqueue.cycles < complete_from or _is_tie(enqueue, record):
-                    quality = "ambiguous"
-                else:
-                    quality = "ok"
-                facts.ready_waits.append(
-                    ReadyWait(
-                        run,
-                        enqueue,
-                        target,
-                        enqueue_actor,
-                        actor[wake.eid] if wake is not None else enqueue_actor,
-                        wake,
-                        switch_out,
-                        quality,
-                        waker_quality=waker_quality,
-                    )
-                )
-            processor = run.epoch.processor
-            # Only a fiber whose enqueue to this CPU was counted leaves its local queue here.
-            if run.source == "local" and processor is not None and target == processor:
-                run.queue_length = lengths.dequeue(processor)
+            self.take_run(record)
         elif role == "IoEnqueue":
             key = (record.get("future"), record.get("processor"))
-            older = open_ios.get(key)
+            older = self.open_ios.get(key)
             if older is not None:
                 older.quality = "ambiguous"
             op = IoOp(
-                record, key[0], _get_processor(record, "processor"), actor[record.eid]
+                record,
+                key[0],
+                _get_processor(record, "processor"),
+                self.facts.actor[record.eid],
             )
-            open_ios[key] = op
-            facts.io_ops.append(op)
+            self.open_ios[key] = op
+            self.facts.io_ops.append(op)
         elif role == "IoComplete":
-            key = (record.get("future"), record.get("processor"))
-            matched = open_ios.pop(key, None)
-            if matched is None:
-                facts.io_unmatched += 1
-                continue
-            matched.complete = record
-            if has_gaps and coverage.has_gap("io", matched.enqueue.cycles, cycles):
-                matched.quality = "cut"
-            elif matched.enqueue.cycles < complete_from or _is_tie(
-                matched.enqueue, record
-            ):
-                matched.quality = "ambiguous"
+            self.take_complete(record)
+
+    def take_enqueue(self, record: Record) -> None:
+        coverage = self.coverage
+        fiber = record.get("fiber")
+        cancel = self.facts.cancel_by_enqueue.get(record.eid)
+        episode = self.open_cancels.pop(fiber, None)
+        self.wakes.pop(fiber, None)
+        switch_out = self.switch_outs.pop(fiber, None)
+        if switch_out is not None and (
+            coverage.has_gap("run", switch_out.cycles, record.cycles)
+            or coverage.has_gap("wait", switch_out.cycles, record.cycles)
+            or not self.is_retained(switch_out)
+        ):
+            switch_out = None
+        wake, waker_quality = self.get_waker_quality(
+            record, cancel, episode, switch_out
+        )
+        self.pending[fiber] = (record, wake, switch_out, waker_quality)
+        target = _get_processor(record, "target")
+        if target is not None:
+            self.lengths.enqueue(target)
+
+    def take_run(self, record: Record) -> None:
+        facts = self.facts
+        actor = facts.actor
+        run = facts.run_by_eid[record.eid]
+        self.open_cancels.pop(run.fiber, None)
+        entry = self.pending.pop(run.fiber, None)
+        target = None
+        if entry is not None:
+            enqueue, wake, switch_out, waker_quality = entry
+            target = _get_processor(enqueue, "target")
+            enqueue_actor = actor[enqueue.eid]
+            if self.coverage.has_gap("wait", enqueue.cycles, record.cycles):
+                quality = "cut"
+            elif not self.is_retained(enqueue) or _is_tie(enqueue, record):
+                quality = "ambiguous"
             else:
-                matched.quality = "ok"
-    for op in open_ios.values():
-        cut = has_gaps and coverage.has_gap("io", op.enqueue.cycles, coverage.end)
-        op.quality = "cut" if cut else "right_open"
+                quality = "ok"
+            facts.ready_waits.append(
+                ReadyWait(
+                    run,
+                    enqueue,
+                    target,
+                    enqueue_actor,
+                    actor[wake.eid] if wake is not None else enqueue_actor,
+                    wake,
+                    switch_out,
+                    quality,
+                    waker_quality=waker_quality,
+                )
+            )
+        processor = run.epoch.processor
+        # Only a fiber whose enqueue to this CPU was counted leaves its local queue here.
+        if run.source == "local" and processor is not None and target == processor:
+            run.queue_length = self.lengths.dequeue(processor)
+        elif run.source == "unknown" and processor is not None:
+            self.lengths.lengths[processor] = None
+
+    def take_complete(self, record: Record) -> None:
+        key = (record.get("future"), record.get("processor"))
+        matched = self.open_ios.pop(key, None)
+        if matched is None:
+            self.facts.io_unmatched += 1
+            return
+        matched.complete = record
+        if self.coverage.has_gap("io", matched.enqueue.cycles, record.cycles):
+            matched.quality = "cut"
+        elif not self.is_retained(matched.enqueue) or _is_tie(matched.enqueue, record):
+            matched.quality = "ambiguous"
+        else:
+            matched.quality = "ok"
+
+
+def _pair_across_rings(facts: Facts, dump: Dump) -> None:
+    """Ready waits, IO operations and queue lengths, in (cycles, ring, slot) order."""
+    coverage = facts.coverage
+    pairing = _Pairing(facts, dump)
+    last_cycles = dump.records[0].cycles if dump.records else 0
+    for group in _get_role_groups(dump.records):
+        cycles = group[0].cycles
+        if coverage.has_gaps:
+            if coverage.has_gap("wait", last_cycles, cycles) or coverage.has_gap(
+                "steal", last_cycles, cycles
+            ):
+                pairing.lengths.forget()
+            last_cycles = max(last_cycles, cycles)
+        for record in group:
+            pairing.take(record)
+    for op in pairing.open_ios.values():
+        if coverage.has_gaps and coverage.has_gap_until_end("io", op.enqueue.cycles):
+            op.quality = "cut"
+        elif not pairing.is_retained(op.enqueue):
+            op.quality = "ambiguous"
+        else:
+            op.quality = "right_open"
+    facts.open_enqueues = [entry[0] for entry in pairing.pending.values()]
 
 
 class _CpuRuns:
-    """The runs of one scheduler CPU in start order, and the cycles its ring covers."""
+    """The runs of one scheduler CPU in start order, the cycles its ring covers, and where its actor is
+    unknown."""
 
-    def __init__(self, first_cycles: int, last_cycles: int) -> None:
+    def __init__(
+        self,
+        first_cycles: int,
+        last_cycles: int,
+        unknown_actor: tuple[list[int], list[int]],
+    ) -> None:
         self.starts: list[int] = []
         self.runs: list[Run] = []
         self.first_cycles = first_cycles
         self.last_cycles = last_cycles
+        self.unknown_actor = unknown_actor
 
 
 def _find_holder(cpu_runs: _CpuRuns, cycles: int) -> tuple[Run | None, str]:
     """The run executing on a CPU at cycles, from another ring's point of view, and the holder quality."""
     if cycles < cpu_runs.first_cycles or cycles > cpu_runs.last_cycles:
+        return None, "unknown"
+    if _is_inside(cpu_runs.unknown_actor, cycles):
         return None, "unknown"
     index = bisect.bisect_right(cpu_runs.starts, cycles) - 1
     if index < 0:
@@ -612,8 +794,8 @@ def _find_holder(cpu_runs: _CpuRuns, cycles: int) -> tuple[Run | None, str]:
 def _find_holders(facts: Facts, dump: Dump) -> None:
     """The run executing on the target CPU of each ready wait when the fiber was queued there. An enqueue
     in the target CPU's own ring has its actor as holder; another ring compares raw cycles, and leaves a
-    tie, overlapping runs, or a time the target ring or the FIBER coverage does not show without holder.
-    """
+    tie, overlapping runs, or a time the target ring, its actor or the run coverage does not show without
+    holder."""
     by_cpu: dict[int, _CpuRuns] = {}
     ring_of_cpu: dict[int, int] = {}
     for epoch in dump.epochs:
@@ -623,7 +805,11 @@ def _find_holders(facts: Facts, dump: Dump) -> None:
         records = dump.rings[ring]
         if records:
             lost = dump.buffers[ring].has_lost_history()
-            by_cpu[cpu] = _CpuRuns(records[0].cycles if lost else 0, records[-1].cycles)
+            by_cpu[cpu] = _CpuRuns(
+                records[0].cycles if lost else 0,
+                records[-1].cycles,
+                facts.unknown_actor.get(ring, ([], [])),
+            )
     for run in facts.runs:
         processor = run.epoch.processor
         if run.epoch.kind == "scheduler" and processor in by_cpu:
@@ -650,15 +836,23 @@ def _find_holders(facts: Facts, dump: Dump) -> None:
 
 
 def _get_complete_from(dump: Dump) -> int:
-    """The TSC from which no ring has lost records: the first retained record of each ring whose older
-    slots were overwritten or cut; the end of the dump for such a ring with no record left.
-    """
+    """The TSC up to which a ring may have lost records. A wrapped ring's first retained record may carry an
+    earlier TSC than the overwritten ones (a probe reuses an earlier TSC read), so its bound is that record's
+    TSC plus the largest backward TSC step seen in any ring; the end of the dump for a wrapped ring with no
+    record left."""
+    backward = 0
+    for records in dump.rings:
+        newest = 0
+        for record in records:
+            if record.cycles < newest:
+                backward = max(backward, newest - record.cycles)
+            else:
+                newest = record.cycles
     complete_from = 0
     for buffer, records in zip(dump.buffers, dump.rings):
         if buffer.valid_from > 0:
-            complete_from = max(
-                complete_from, records[0].cycles if records else dump.end_cycles
-            )
+            bound = records[0].cycles + backward if records else dump.end_cycles
+            complete_from = max(complete_from, bound)
     return complete_from
 
 
@@ -672,18 +866,38 @@ def _mark_migrations(runs: list[Run]) -> None:
         last_cpu[run.fiber] = run.epoch.processor
 
 
+def _mark_unproven(facts: Facts) -> None:
+    """In a dump whose coverage is not known, a fact the records support is unproven, not ok."""
+    items: list[Run | ReadyWait | DispatchPass | Park | IoOp] = []
+    items += facts.runs
+    items += facts.ready_waits
+    items += facts.passes
+    items += facts.parks
+    items += facts.io_ops
+    for item in items:
+        if item.quality == "ok":
+            item.quality = "unproven"
+
+
 def build_facts(dump: Dump) -> Facts:
     """Reconstruct the facts of dump."""
     facts = Facts(Coverage(dump), [None] * len(dump.records), _get_complete_from(dump))
     for buffer, records in zip(dump.buffers, dump.rings):
-        _walk_ring(facts, dump, buffer.has_lost_history(), records)
+        _walk_ring(facts, dump, buffer.index, buffer.has_lost_history(), records)
     facts.runs.sort(key=lambda run: run.record.eid)
     facts.passes.sort(key=lambda item: item.record.eid)
     facts.parks.sort(key=lambda park: park.record.eid)
     _mark_migrations(facts.runs)
     _pair_across_rings(facts, dump)
     _find_holders(facts, dump)
+    if not facts.coverage.known:
+        _mark_unproven(facts)
     return facts
+
+
+def is_supported(quality: str) -> bool:
+    """True for a fact the records support: ok, or unproven in a dump whose coverage is not known."""
+    return quality in ("ok", "unproven")
 
 
 class Selection:
@@ -699,6 +913,19 @@ class Selection:
         self.cpu = params.cpu
         self.begin = params.begin
         self.end = params.end
+
+    def get_untimed(self) -> "Selection":
+        """The same filters without --begin and --end, for facts that are clipped to the window instead."""
+        untimed = copy.copy(self)
+        untimed.begin = 0.0
+        untimed.end = 0.0
+        return untimed
+
+    def get_window_ns(self) -> tuple[int, int]:
+        """The --begin / --end window in nanoseconds; the end is NEVER without --end."""
+        begin = self.origin + int(self.begin * 1000)
+        end = self.origin + int(self.end * 1000) if self.end else NEVER
+        return begin, end
 
     def keep_place(self, record: Record) -> bool:
         """The time and ring owner filters."""
