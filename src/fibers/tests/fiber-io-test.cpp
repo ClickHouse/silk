@@ -13,9 +13,11 @@
 
 #include <fcntl.h>
 #include <poll.h>
+#include <sched.h>
 #include <unistd.h>
 
 #include <arpa/inet.h>
+#include <fibers/cpu.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 
@@ -840,6 +842,100 @@ TEST(FiberIo, spliceLargeLength)
     ::close(source[1]);
     ::close(pipeFds[0]);
     ::close(pipeFds[1]);
+}
+
+// A fiber that never yields holds its processor, so only a thief that claims the service loop of that
+// processor can complete an IO on its ring. The profiler is on, so the single-producer assert in
+// Profiler::enqueue checks the events that the thief records.
+TEST(FiberIo, thiefCompletesIoOfBlockedProcessor)
+{
+    if (getAvailableProcessorCount() < 2)
+    {
+        GTEST_SKIP() << "requires at least 2 CPUs";
+    }
+
+    struct BlockerParams
+    {
+        std::atomic<bool> * stop;
+        std::atomic<uint16_t> * cpu;
+
+        static int fiberMain(BlockerParams * params) noexcept
+        {
+            params->cpu->store(getCurrentProcessor(), std::memory_order_release);
+            while (!params->stop->load(std::memory_order_relaxed))
+            {
+                cpuPause();
+            }
+            return 0;
+        }
+    };
+
+    int fds[2];
+    int r = ::pipe(fds);
+    ASSERT_EQ(r, 0);
+
+    cpu_set_t savedMask;
+    r = ::sched_getaffinity(0, sizeof(cpu_set_t), &savedMask);
+    ASSERT_EQ(r, 0);
+
+    std::atomic<bool> stop{false};
+    std::atomic<uint16_t> blockerCpu{kInvalidProcessorNumber};
+    FiberFuture blocker;
+    r = FiberScheduler::run(BlockerParams::fiberMain, {&stop, &blockerCpu}, &blocker);
+    ASSERT_EQ(r, 0);
+
+    uint16_t cpu = kInvalidProcessorNumber;
+    while (cpu == kInvalidProcessorNumber)
+    {
+        cpuPause();
+        cpu = blockerCpu.load(std::memory_order_acquire);
+    }
+
+    // The blocker and the read use this stack frame, so the results are checked only after both complete.
+    // Submit the read from the CPU of the blocker, so that it goes into the ring of the blocked processor.
+    int pinResult = pinThreadToCpu(cpu);
+
+    char buffer = 0;
+    iovec readIov{&buffer, sizeof(buffer)};
+    uint64_t bytesRead = 0;
+    FiberScheduler::IoFuture readFuture;
+    FiberScheduler::read(fds[0], &readIov, 1, 0, &bytesRead, &readFuture);
+
+    int restoreResult = pinThreadToCpus(savedMask);
+
+    const char message = 'x';
+    ssize_t bytesWritten = ::write(fds[1], &message, sizeof(message));
+
+    // The limit only bounds a failing run: with no thief the read waits for the stop. A fiber sleep cannot
+    // bound it, because its timer can belong to the blocked processor.
+    int readResult;
+    bool completedByThief = readFuture.isSet(&readResult);
+    for (uint32_t i = 0; i < 10'000 && !completedByThief; ++i)
+    {
+        ::usleep(1000);
+        completedByThief = readFuture.isSet(&readResult);
+    }
+
+    stop.store(true, std::memory_order_relaxed);
+    blocker.wait();
+
+    if (bytesWritten != 1)
+    {
+        readFuture.cancel();
+    }
+
+    readResult = readFuture.wait();
+
+    ASSERT_EQ(pinResult, 0);
+    ASSERT_EQ(restoreResult, 0);
+    ASSERT_EQ(bytesWritten, 1);
+    ASSERT_TRUE(completedByThief);
+    ASSERT_EQ(readResult, 0);
+    ASSERT_EQ(bytesRead, 1u);
+    ASSERT_EQ(buffer, message);
+
+    ::close(fds[0]);
+    ::close(fds[1]);
 }
 
 } // namespace silk
