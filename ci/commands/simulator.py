@@ -24,6 +24,7 @@ class SimulatorParams:
     flamegraph: bool = False
     print_counters: bool = False
     disable_cpu_adjust: bool = False
+    latency_target_ns: int = 0
     timeout: int = 180
 
 
@@ -64,6 +65,8 @@ def cmd_simulator(preset: str, config: str, params: SimulatorParams) -> None:
         args += ["--print-counters"]
     if params.disable_cpu_adjust:
         args += ["--disable-cpu-adjust"]
+    if params.latency_target_ns:
+        args += ["--latency-target-ns", str(params.latency_target_ns)]
 
     param_note = f" ({', '.join(params.param)})" if params.param else ""
     print()

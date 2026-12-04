@@ -30,6 +30,7 @@ int main(int argc, char ** argv)
     std::vector<std::string> paramArgs;
     bool countersRequested = false;
     bool cpuAdjustDisabled = false;
+    uint32_t latencyTargetNs = 0;
     bool verbose = false;
 
     cxxopts::Options cli("fibers-simulator", "fiber scheduler workload simulator");
@@ -42,6 +43,7 @@ int main(int argc, char ** argv)
         ("param",          "override a config param (name=value, repeatable)", cxxopts::value<std::vector<std::string>>(paramArgs))
         ("print-counters", "print scheduler latency and counters",            cxxopts::value<bool>(countersRequested))
         ("disable-cpu-adjust", "pin the scheduler CPU width at full",    cxxopts::value<bool>(cpuAdjustDisabled))
+        ("latency-target-ns", "widen the CPU width on ready waits over this target (0: on backlog)", cxxopts::value<uint32_t>(latencyTargetNs))
         ("v,verbose",      "enable debug logging",                            cxxopts::value<bool>(verbose))
         ("h,help",         "print help");
     // clang-format on
@@ -108,6 +110,11 @@ int main(int argc, char ** argv)
     config.verifyConsumed();
 
     silk::FiberScheduler::Options options{.enableProfiler = countersRequested, .disableCpuAdjust = cpuAdjustDisabled};
+    if (latencyTargetNs)
+    {
+        options.cpuWidthPolicy = silk::FiberScheduler::CpuWidthPolicy::LATENCY;
+        options.latencyTargetNs = latencyTargetNs;
+    }
     silk::FiberScheduler::initialize(&options);
 
     executor.execute(pipeline.get());
