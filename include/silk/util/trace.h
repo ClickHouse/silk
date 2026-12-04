@@ -5,6 +5,7 @@
 #include <silk/util/tsc.h>
 
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <string_view>
 #include <type_traits>
@@ -14,6 +15,7 @@ namespace silk
 {
 
 class Error;
+class FiberScheduler;
 
 /** Decoding of one trace event argument, as the readout tools print it. */
 enum class TraceArgType : uint8_t
@@ -25,6 +27,7 @@ enum class TraceArgType : uint8_t
     POINTER,
     FIBER_ID,
     TEXT,
+    PROCESSOR,
 };
 
 /** One argument of a trace event: its name, type and position in the record. */
@@ -74,7 +77,8 @@ struct TraceGroupInfo
 
 /**
  * Schema of a set of trace events declared together by SILK_TRACE_DECLARE_PROVIDER. A provider owns one page of
- * event ids and a set of group bits; the readout learns every registered provider from the dump.
+ * event ids and a set of group bits; the readout learns every registered provider from the dump. A registered
+ * provider and the strings it points to must stay valid for the life of the process.
  */
 struct TraceProvider
 {
@@ -84,13 +88,15 @@ struct TraceProvider
     const TraceEventInfo * events = nullptr;
     /** Groups of the provider, groupCount entries. */
     const TraceGroupInfo * groups = nullptr;
+    /** One bit per event, set while Tracer::setEvents keeps the event off; eventCount / 64 + 1 words. */
+    std::atomic<uint64_t> * disabledEvents = nullptr;
     /** First event id of the provider page. */
     uint16_t idBase = 0;
     /** Number of events. */
     uint16_t eventCount = 0;
     /** Number of groups. */
     uint8_t groupCount = 0;
-    /** Next registered provider. */
+    /** Next registered provider; set before the provider is published. */
     TraceProvider * next = nullptr;
 };
 
@@ -105,7 +111,8 @@ enum class TraceThreadKind : uint8_t
 
 /**
  * Ring of fixed-size trace records written by exactly one thread. The ring always overwrites the oldest records.
- * A reader on another thread (a snapshot) or in gdb finds the valid records from writeIndex.
+ * Before a record the writer raises claimIndex, after it writeIndex; a reader on another thread, in gdb or in a
+ * core keeps the slots in [max(writeIndex, claimIndex) - capacity, writeIndex).
  */
 struct TraceBuffer
 {
@@ -121,15 +128,17 @@ struct TraceBuffer
     /** Owner-written region. */
     struct alignas(kCacheLineSize)
     {
-        /** Number of slots written since the buffer was allocated. */
+        /** Number of slots completely written since the buffer was allocated. */
         std::atomic<uint64_t> writeIndex{};
+        /** Number of slots written or being written; ahead of writeIndex while a record is in flight. */
+        std::atomic<uint64_t> claimIndex{};
     };
 
     /** Region written at attach and read by the readout. */
     struct alignas(kCacheLineSize)
     {
-        /** Record words, (slotMask + 1) * SLOT_WORDS entries, mmap'd at initialization. */
-        std::atomic<uint64_t> * words = nullptr;
+        /** Record words, (slotMask + 1) * SLOT_WORDS entries, mapped at initialization; accessed atomically. */
+        uint64_t * words = nullptr;
         /** Slot count minus one; the slot count is a power of two. */
         uint64_t slotMask = 0;
         /** writeIndex when the current owner attached; older records belong to a previous owner. */
@@ -156,18 +165,24 @@ struct TraceClockAnchor
     uint64_t realtimeNs = 0;
 };
 
-/** The calling thread's binding; valid while generation matches the tracer's. */
-struct TraceThreadState
+/** One change of the enabled group mask, kept so the readout knows which groups covered which time. */
+struct TraceMaskChange
 {
-    /** Bound buffer; null when none was free. */
-    TraceBuffer * buffer = nullptr;
-    /** Tracer generation the binding belongs to; zero = unbound. */
-    uint64_t generation = 0;
+    /** TSC cycles of the change. */
+    uint64_t cycles = 0;
+    /** Group mask from then on. */
+    uint64_t groupMask = 0;
 };
+
+/** Called with the address and size of a ring mapping after it is mapped and before it is unmapped. */
+using TraceMemoryCallback = void(void * address, size_t size) noexcept;
 
 /** Global tracer state. */
 struct TraceState
 {
+    /** Group mask changes kept for the dump; older changes are dropped. */
+    static constexpr uint32_t MASK_HISTORY_SIZE = 64;
+
     /** Read-mostly line polled by every probe. */
     struct alignas(kCacheLineSize)
     {
@@ -177,9 +192,11 @@ struct TraceState
         std::atomic<uint64_t> generation{1};
     };
 
-    /** Cold state: written at initialize and on external attach / detach. */
+    /** Buffer pool: written at initialize, destroy and on thread attach / detach, under poolLock. */
     struct alignas(kCacheLineSize)
     {
+        /** Serializes the pool, buffer ownership and destroy. */
+        SpinLock poolLock;
         /** Buffer array: scheduler buffers, worker buffers, external buffers. */
         TraceBuffer * buffers = nullptr;
         /** Number of buffers. */
@@ -188,42 +205,65 @@ struct TraceState
         uint16_t schedulerBuffers = 0;
         /** Number of worker buffers. */
         uint16_t workerBuffers = 0;
-        /** Slots per buffer. */
-        uint64_t bufferSlots = 0;
-        /** Protects freeBuffers and providers. */
-        SpinLock lock;
         /** Free external buffers. */
         TraceBuffer * freeBuffers = nullptr;
-        /** Registered providers. */
-        TraceProvider * providers = nullptr;
+        /** Called before each ring is unmapped; null for none. */
+        TraceMemoryCallback * accountUnmapped = nullptr;
+        /** Threads that found no free external buffer. */
+        std::atomic<uint64_t> missingBufferCount{};
+    };
+
+    /** Providers and group mask history: written on registration and mask changes, under providerLock. */
+    struct alignas(kCacheLineSize)
+    {
+        /** Serializes registration, name lookup and the mask history. */
+        SpinLock providerLock;
+        /** Registered providers, newest first; readers traverse it without the lock. */
+        std::atomic<TraceProvider *> providers{};
+        /** The last MASK_HISTORY_SIZE mask changes, a ring indexed by maskChangeCount. */
+        TraceMaskChange maskHistory[MASK_HISTORY_SIZE];
+        /** Mask changes since initialize. */
+        uint32_t maskChangeCount = 0;
+        /** TSC cycles of the last Tracer::startCapture; zero when none. */
+        uint64_t captureStartCycles = 0;
         /** Clock sample taken at initialize. */
         TraceClockAnchor initializeAnchor;
         /** Tsc::getFrequency at initialize, for readers of a core. */
         uint64_t tscFrequency = 0;
-        /** Threads that found no free external buffer. */
-        std::atomic<uint64_t> missingBufferCount{};
     };
 };
 
 /**
  * Process-wide in-memory event tracer. Every thread that emits an event writes into its own ring, so a probe takes
  * no lock and no atomic read-modify-write. A probe whose group is disabled costs one relaxed load and a branch.
- * Lifecycle: initialize once before any probe can fire with its group enabled, destroy after the last one.
+ * Requires silk::initialize (the TSC frequency). Lifecycle: initialize once, destroy after the last probe and the
+ * last dump have finished.
  */
 class Tracer
 {
 public:
+    /** False when the probes are compiled out (SILK_TRACE=OFF). */
+#if defined(SILK_TRACE_DISABLED)
+    static constexpr bool COMPILED = false;
+#else
+    static constexpr bool COMPILED = true;
+#endif
+
     /** Group bits owned by silk; applications use bits FIRST_APPLICATION_GROUP and above. */
     static constexpr uint8_t FIRST_APPLICATION_GROUP = 32;
 
-    /** Event ids per provider page. */
+    /** Event ids per provider page; a provider's idBase is a multiple of it. */
     static constexpr uint16_t PROVIDER_PAGE_SIZE = 0x1000;
 
-    /** Sizes of the buffer pool. */
+    /** Sizes of the buffer pool and the initial group mask. */
     struct Options
     {
-        /** Slots per buffer; rounded up to a power of two. */
-        uint32_t bufferSlots = 32 * 1024;
+        /** Slots per scheduler thread ring; rounded up to a power of two. */
+        uint32_t schedulerSlots = 32 * 1024;
+        /** Slots per worker thread ring; rounded up to a power of two. */
+        uint32_t workerSlots = 4 * 1024;
+        /** Slots per external thread ring; rounded up to a power of two. */
+        uint32_t externalSlots = 4 * 1024;
         /** Buffers reserved for scheduler threads, indexed by processor number. */
         uint16_t schedulerBuffers = 0;
         /** Buffers reserved for worker threads, indexed by worker number. */
@@ -232,19 +272,23 @@ public:
         uint16_t externalBuffers = 16;
         /** Initial group mask. */
         uint64_t groups = 0;
+        /** Called after each ring is mapped; null for none. */
+        TraceMemoryCallback * accountMapped = nullptr;
+        /** Called before each ring is unmapped; null for none. */
+        TraceMemoryCallback * accountUnmapped = nullptr;
     };
 
-    /** Allocate the buffer pool and set the group mask. Returns 0 or ENOMEM. */
+    /** Allocate the buffer pool and set the group mask. Returns 0, ENOMEM, or the errno of a failed mapping. */
     static int initialize(const Options & options, Error * error) noexcept;
 
-    /** Free the buffer pool; every thread must have stopped emitting events. */
+    /** Free the buffer pool; every probe and every dump must have finished. */
     static void destroy() noexcept;
 
     /** Return true when any group in groupMask is enabled. */
-    static bool isEnabled(uint64_t groupMask) noexcept { return state.groupMask.load(std::memory_order_relaxed) & groupMask; }
+    static bool isEnabled(uint64_t groupMask) noexcept;
 
     /** Return the enabled group mask. */
-    static uint64_t getGroups() noexcept { return state.groupMask.load(std::memory_order_relaxed); }
+    static uint64_t getGroups() noexcept;
 
     /** Enable exactly the groups in groupMask; probes on every thread see the change at their next event. */
     static void setGroups(uint64_t groupMask) noexcept;
@@ -255,23 +299,31 @@ public:
     /** Disable the groups in groupMask, leaving the others as they are. */
     static void disableGroups(uint64_t groupMask) noexcept;
 
+    /** Start a capture: enable exactly groupMask; the readout ignores the records written before this call. */
+    static void startCapture(uint64_t groupMask) noexcept;
+
+    /** Stop a capture: disable every group, so the rings keep the capture for a dump. */
+    static void stopCapture() noexcept;
+
     /**
      * Parse a comma-separated list of group names of the registered providers (case-insensitive), "all", or masks
-     * in C notation ("fiber,width,0x100000000") into groupMask. EINVAL names an unknown group.
+     * in C notation ("fiber,width,0x100000000") into groupMask. EINVAL names an unknown group or a bad number.
      */
     static int parseGroups(std::string_view names, uint64_t * groupMask, Error * error) noexcept;
 
     /**
+     * Turn events on or off inside their enabled groups: a comma-separated list of event names, each "Event" or
+     * "Provider.Event", or "all". Every event starts on. EINVAL names an unknown event.
+     */
+    static int setEvents(std::string_view names, bool enabled, Error * error) noexcept;
+
+    /**
      * Add a provider's schema to the dump and its group names to parseGroups. Callable at any time, before or
-     * after initialize; registering a provider again does nothing. EEXIST when its id page or a group bit is taken.
+     * after initialize; registering a provider again does nothing. EINVAL when its idBase is not a page start, its
+     * events overflow the page, or a group bit is out of range; EEXIST when its page, a group bit or a group name
+     * is taken. Pages 0x0000 and 0xF000 belong to silk.
      */
     static int registerProvider(TraceProvider * provider, Error * error) noexcept;
-
-    /** Bind a reserved buffer to the calling scheduler or worker thread; index is the processor or worker number. */
-    static void attachThread(TraceThreadKind kind, uint16_t index) noexcept;
-
-    /** Unbind the calling thread's buffer; an external buffer returns to the pool. */
-    static void detachThread() noexcept;
 
     /** Write every provider schema and every buffer to fd. Safe while other threads emit events. */
     static int dump(int fd, Error * error) noexcept;
@@ -279,39 +331,49 @@ public:
     /** Write the dump to a new file at path, replacing an existing one. */
     static int dump(const char * path, Error * error) noexcept;
 
-    /** Return the calling thread's buffer, binding an external one on first use; null when none is free. */
-    static TraceBuffer * getThreadBuffer() noexcept;
-
     /** Return the number of threads that found no free external buffer; their events are dropped. */
-    static uint64_t getMissingBufferCount() noexcept { return state.missingBufferCount.load(std::memory_order_relaxed); }
+    static uint64_t getMissingBufferCount() noexcept;
 
 private:
+    template <uint16_t Id, uint8_t Group, typename Signature>
+    friend struct TraceEvent;
+    friend class FiberScheduler;
+    friend struct TraceThreadSlot;
+
     //
-    // Data structures.
+    // Thread binding (the scheduler and the event writers).
     //
 
-    /** Returns an external buffer to the pool at thread exit. */
-    struct ThreadSlot
-    {
-        /** Return the bound external buffer to the pool. */
-        ~ThreadSlot() noexcept;
-    };
+    /** Bind the reserved buffer of a scheduler (index = processor) or worker (index = worker number) thread. */
+    static void attachThread(TraceThreadKind kind, uint16_t index) noexcept;
+
+    /** Unbind the calling thread's buffer; an external buffer returns to the pool. */
+    static void detachThread() noexcept;
+
+    /** Return the calling thread's buffer, binding an external one on first use; null when none is free. */
+    static TraceBuffer * getThreadBuffer() noexcept;
 
     //
     // Helpers.
     //
 
+    /** Bind a free external buffer to the calling thread. */
     static TraceBuffer * attachExternalThread() noexcept;
+
+    /** Make the calling thread the owner of buffer and write its ThreadAttach record. */
     static void bindBuffer(TraceBuffer * buffer, TraceThreadKind kind, uint16_t processorNumber) noexcept;
+
+    /** Store the new mask and add it to the history. */
+    static void changeGroups(uint64_t groupMask, bool startsCapture) noexcept;
+
+    /** Sample the TSC and the two clocks. */
     static void sampleClockAnchor(TraceClockAnchor * anchor) noexcept;
 
     //
     // State.
     //
 
-    /** The calling thread's binding. */
-    inline static thread_local TraceThreadState threadState;
-
+    /** The process-wide state. */
     inline static TraceState state;
 };
 
@@ -337,7 +399,7 @@ struct TraceArg<T, std::enable_if_t<std::is_integral_v<T> && !std::is_same_v<T, 
     static constexpr uint8_t ENUM_COUNT = 0;
 
     /** Return the value zero-extended to 64 bits. */
-    static uint64_t encode(T value) noexcept { return static_cast<std::make_unsigned_t<T>>(value); }
+    static uint64_t encode(T value) noexcept;
 };
 
 /** Booleans. */
@@ -354,7 +416,7 @@ struct TraceArg<bool>
     static constexpr uint8_t ENUM_COUNT = 0;
 
     /** Return 1 for true, 0 for false. */
-    static uint64_t encode(bool value) noexcept { return value; }
+    static uint64_t encode(bool value) noexcept;
 };
 
 /** Enums declared with SILK_TRACE_ENUM. */
@@ -371,7 +433,7 @@ struct TraceArg<T, std::enable_if_t<std::is_enum_v<T>>>
     static constexpr uint8_t ENUM_COUNT = getTraceEnumCount(T{});
 
     /** Return the underlying value. */
-    static uint64_t encode(T value) noexcept { return static_cast<std::make_unsigned_t<std::underlying_type_t<T>>>(value); }
+    static uint64_t encode(T value) noexcept;
 };
 
 /** Pointers, printed in hex. */
@@ -388,7 +450,7 @@ struct TraceArg<T *>
     static constexpr uint8_t ENUM_COUNT = 0;
 
     /** Return the address. */
-    static uint64_t encode(T * value) noexcept { return reinterpret_cast<uintptr_t>(value); }
+    static uint64_t encode(T * value) noexcept;
 };
 
 /**
@@ -426,7 +488,34 @@ struct TraceArg<TraceText>
     static constexpr uint8_t ENUM_COUNT = 0;
 
     /** Return the characters. */
-    static uint64_t encode(TraceText text) noexcept { return text.chars; }
+    static uint64_t encode(TraceText text) noexcept;
+};
+
+/** A processor number as a trace argument; the readout prints kInvalidProcessorNumber as none. */
+struct TraceProcessor
+{
+    /** Wrap a processor number; implicit, so probes pass a uint16_t. */
+    constexpr TraceProcessor(uint16_t number) noexcept;
+
+    /** The processor number. */
+    uint16_t number = kInvalidProcessorNumber;
+};
+
+/** Processor numbers. */
+template <>
+struct TraceArg<TraceProcessor>
+{
+    /** Bits the value takes in the record. */
+    static constexpr uint8_t BITS = 16;
+    /** How the readout decodes the value. */
+    static constexpr TraceArgType TYPE = TraceArgType::PROCESSOR;
+    /** Enumerator names; none. */
+    static constexpr const char * const * ENUM_NAMES = nullptr;
+    /** Number of ENUM_NAMES. */
+    static constexpr uint8_t ENUM_COUNT = 0;
+
+    /** Return the number. */
+    static uint64_t encode(TraceProcessor processor) noexcept;
 };
 
 /** Payload lanes of a record. */
@@ -488,9 +577,11 @@ struct TraceEvent<Id, Group, void(Args...)>
     static constexpr void describe(const char * const * names, TraceArgInfo * infos) noexcept;
 
 private:
+    /** Encode each argument into its lane. */
     template <size_t... I>
     static void pack(std::index_sequence<I...>, uint64_t * lanes, Args... args) noexcept;
 
+    /** Fill infos for each argument. */
     template <size_t... I>
     static constexpr void describeArgs(std::index_sequence<I...>, const char * const * names, TraceArgInfo * infos) noexcept;
 };
@@ -513,33 +604,88 @@ struct TraceArgTable
 inline void TraceBuffer::write(uint64_t cycles, uint16_t eventId, const uint64_t * lanes, uint32_t slotCount) noexcept
 {
     uint64_t index = writeIndex.load(std::memory_order_relaxed);
+    uint64_t endIndex = index + slotCount;
     uint64_t cpu = getCurrentProcessor();
-    std::atomic<uint64_t> * slot = &words[(index & slotMask) * SLOT_WORDS];
     uint64_t header = eventId | (cpu << 16) | (lanes[0] << 32);
-    slot[0].store(cycles, std::memory_order_relaxed);
-    slot[1].store(header, std::memory_order_relaxed);
-    slot[2].store(lanes[1], std::memory_order_relaxed);
-    slot[3].store(lanes[2], std::memory_order_relaxed);
+
+    // Claim before overwriting: a reader that sees any word of this record after its acquire fence also sees the
+    // claim, and drops the overwritten slots.
+    claimIndex.store(endIndex, std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_release);
+
+    uint64_t * slot = &words[(index & slotMask) * SLOT_WORDS];
+    std::atomic_ref<uint64_t>(slot[0]).store(cycles, std::memory_order_relaxed);
+    std::atomic_ref<uint64_t>(slot[1]).store(header, std::memory_order_relaxed);
+    std::atomic_ref<uint64_t>(slot[2]).store(lanes[1], std::memory_order_relaxed);
+    std::atomic_ref<uint64_t>(slot[3]).store(lanes[2], std::memory_order_relaxed);
 
     if (slotCount == 2)
     {
         slot = &words[((index + 1) & slotMask) * SLOT_WORDS];
-        slot[0].store(lanes[3], std::memory_order_relaxed);
-        slot[1].store(CONTINUATION_ID, std::memory_order_relaxed);
-        slot[2].store(lanes[4], std::memory_order_relaxed);
-        slot[3].store(lanes[5], std::memory_order_relaxed);
+        std::atomic_ref<uint64_t>(slot[0]).store(lanes[3], std::memory_order_relaxed);
+        std::atomic_ref<uint64_t>(slot[1]).store(CONTINUATION_ID, std::memory_order_relaxed);
+        std::atomic_ref<uint64_t>(slot[2]).store(lanes[4], std::memory_order_relaxed);
+        std::atomic_ref<uint64_t>(slot[3]).store(lanes[5], std::memory_order_relaxed);
     }
 
-    writeIndex.store(index + slotCount, std::memory_order_release);
+    writeIndex.store(endIndex, std::memory_order_release);
 }
 
-inline TraceBuffer * Tracer::getThreadBuffer() noexcept
+inline bool Tracer::isEnabled(uint64_t groupMask) noexcept
 {
-    if (threadState.generation != state.generation.load(std::memory_order_relaxed)) [[unlikely]]
+    if constexpr (!COMPILED)
     {
-        return attachExternalThread();
+        return false;
     }
-    return threadState.buffer;
+    return state.groupMask.load(std::memory_order_relaxed) & groupMask;
+}
+
+inline uint64_t Tracer::getGroups() noexcept
+{
+    return state.groupMask.load(std::memory_order_relaxed);
+}
+
+inline uint64_t Tracer::getMissingBufferCount() noexcept
+{
+    return state.missingBufferCount.load(std::memory_order_relaxed);
+}
+
+template <typename T>
+uint64_t TraceArg<T, std::enable_if_t<std::is_integral_v<T> && !std::is_same_v<T, bool>>>::encode(T value) noexcept
+{
+    return static_cast<std::make_unsigned_t<T>>(value);
+}
+
+inline uint64_t TraceArg<bool>::encode(bool value) noexcept
+{
+    return value;
+}
+
+template <typename T>
+uint64_t TraceArg<T, std::enable_if_t<std::is_enum_v<T>>>::encode(T value) noexcept
+{
+    return static_cast<std::make_unsigned_t<std::underlying_type_t<T>>>(value);
+}
+
+template <typename T>
+uint64_t TraceArg<T *>::encode(T * value) noexcept
+{
+    return reinterpret_cast<uintptr_t>(value);
+}
+
+inline uint64_t TraceArg<TraceText>::encode(TraceText text) noexcept
+{
+    return text.chars;
+}
+
+constexpr TraceProcessor::TraceProcessor(uint16_t number) noexcept
+    : number(number)
+{
+}
+
+inline uint64_t TraceArg<TraceProcessor>::encode(TraceProcessor processor) noexcept
+{
+    return processor.number;
 }
 
 template <uint32_t ArgCount>
@@ -671,6 +817,10 @@ constexpr TraceArgTable<Event, ArgCount>::TraceArgTable(const char * const * nam
         static constexpr const char * NAMES[] = SILK_TRACE_NAME_ARRAY names; \
         static_assert(sizeof(NAMES) / sizeof(NAMES[0]) == ARG_COUNT + 1, "trace event names and types differ in count"); \
         static constexpr silk::TraceArgTable<name##Event, ARG_COUNT> ARGS{NAMES}; \
+        static bool isEventEnabled() noexcept \
+        { \
+            return !((disabledEvents[name##Index / 64].load(std::memory_order_relaxed) >> (name##Index % 64)) & 1); \
+        } \
     };
 #define SILK_TRACE_DESCRIBE_EVENT(name, group, types, names) \
     silk::TraceEventInfo{#name, name::ARGS.args, name::ID, name::GROUP, name::ARG_COUNT, name::LAYOUT.slotCount},
@@ -693,23 +843,17 @@ constexpr TraceArgTable<Event, ArgCount>::TraceArgTable(const char * const * nam
     { \
     static constexpr uint16_t ID_BASE = idBase; \
     groupList(SILK_TRACE_DECLARE_GROUP) enum : uint16_t { eventList(SILK_TRACE_EVENT_INDEX) EVENT_COUNT }; \
+    inline std::atomic<uint64_t> disabledEvents[EVENT_COUNT / 64 + 1]{}; \
     eventList(SILK_TRACE_DECLARE_EVENT) inline constexpr silk::TraceEventInfo events[] = {eventList(SILK_TRACE_DESCRIBE_EVENT)}; \
     inline constexpr silk::TraceGroupInfo groups[] = {groupList(SILK_TRACE_DESCRIBE_GROUP)}; \
     inline silk::TraceProvider provider{ \
-        #name, events, groups, ID_BASE, EVENT_COUNT, static_cast<uint8_t>(sizeof(groups) / sizeof(groups[0])), nullptr}; \
+        #name, events, groups, disabledEvents, ID_BASE, EVENT_COUNT, static_cast<uint8_t>(sizeof(groups) / sizeof(groups[0])), nullptr}; \
     }
 
 #if defined(SILK_TRACE_DISABLED)
-// The arguments stay type-checked and referenced but are never evaluated.
-#    define SILK_TRACE(provider, event, ...) \
-        do \
-        { \
-            if constexpr (false) \
-            { \
-                provider::event::write(0 __VA_OPT__(, ) __VA_ARGS__); \
-            } \
-        } while (0)
-#    define SILK_TRACE_AT(cycles, provider, event, ...) \
+// Every probe compiles to nothing; the arguments stay type-checked and referenced but are never evaluated.
+#    define SILK_TRACE_IS_ENABLED(provider, event) false
+#    define SILK_TRACE_WRITE(cycles, provider, event, ...) \
         do \
         { \
             if constexpr (false) \
@@ -718,22 +862,29 @@ constexpr TraceArgTable<Event, ArgCount>::TraceArgTable(const char * const * nam
             } \
         } while (0)
 #else
-/** Emit event of provider with the given arguments when its group is enabled; the arguments are evaluated only then. */
-#    define SILK_TRACE(provider, event, ...) \
-        do \
-        { \
-            if (silk::Tracer::isEnabled(provider::event::GROUP_MASK)) [[unlikely]] \
-            { \
-                provider::event::write(silk::Tsc::getCycles() __VA_OPT__(, ) __VA_ARGS__); \
-            } \
-        } while (0)
-/** SILK_TRACE with a TSC value the caller already read. */
-#    define SILK_TRACE_AT(cycles, provider, event, ...) \
-        do \
-        { \
-            if (silk::Tracer::isEnabled(provider::event::GROUP_MASK)) [[unlikely]] \
-            { \
-                provider::event::write((cycles)__VA_OPT__(, ) __VA_ARGS__); \
-            } \
-        } while (0)
+/** True when the group of event is enabled and the event is not turned off. */
+#    define SILK_TRACE_IS_ENABLED(provider, event) \
+        (silk::Tracer::isEnabled(provider::event::GROUP_MASK) && provider::event::isEventEnabled())
+/** Write event unconditionally, at cycles; for a probe that tested SILK_TRACE_IS_ENABLED itself. */
+#    define SILK_TRACE_WRITE(cycles, provider, event, ...) provider::event::write((cycles)__VA_OPT__(, ) __VA_ARGS__)
 #endif
+
+/** Emit event of provider with the given arguments when it is enabled; the arguments are evaluated only then. */
+#define SILK_TRACE(provider, event, ...) \
+    do \
+    { \
+        if (SILK_TRACE_IS_ENABLED(provider, event)) [[unlikely]] \
+        { \
+            SILK_TRACE_WRITE(silk::Tsc::getCycles(), provider, event __VA_OPT__(, ) __VA_ARGS__); \
+        } \
+    } while (0)
+
+/** SILK_TRACE with a TSC value the caller already read. */
+#define SILK_TRACE_AT(cycles, provider, event, ...) \
+    do \
+    { \
+        if (SILK_TRACE_IS_ENABLED(provider, event)) [[unlikely]] \
+        { \
+            SILK_TRACE_WRITE(cycles, provider, event __VA_OPT__(, ) __VA_ARGS__); \
+        } \
+    } while (0)

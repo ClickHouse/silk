@@ -44,7 +44,6 @@ void TraceBenchFixture::SetUp(benchmark::State & state)
 void TraceBenchFixture::TearDown(benchmark::State & state)
 {
     SILK_UNUSED(state);
-    Tracer::detachThread();
     Tracer::destroy();
 }
 

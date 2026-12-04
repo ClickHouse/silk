@@ -33,6 +33,7 @@ struct TestBuffer
     TraceThreadKind kind = TraceThreadKind::NONE;
     int32_t threadId = 0;
     uint64_t capacity = 0;
+    uint32_t badRecords = 0;
     std::vector<TestRecord> records;
 };
 
@@ -147,6 +148,14 @@ inline TestDump dumpTrace()
             if (slot + slots > slotCount)
             {
                 break;
+            }
+
+            // A two-slot record whose second slot is not a continuation is not a record.
+            if (slots == 2 && (word[5] & 0xFFFF) != TraceBuffer::CONTINUATION_ID)
+            {
+                ++buffer.badRecords;
+                ++slot;
+                continue;
             }
 
             record.lanes[0] = word[1] >> 32;
