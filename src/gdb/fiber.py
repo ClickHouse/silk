@@ -12,6 +12,10 @@ Commands:
   fiber-dump-uring [cpu]          Dump per-processor io_uring ring state
   fiber-dump-scheduler            Dump the scheduler-wide state
   fiber-dump-counters [cpu]       Dump the Perf simple counters
+  fiber-dump-trace [--last N] [--cpu C] [--fiber CPU:COUNTER]
+                                  Print the newest trace records merged by time
+  fiber-trace-groups [MASK]       Show or set the enabled trace groups
+  fiber-trace-save PATH           Write the trace rings in the Tracer::dump format
 """
 
 import gdb
@@ -1346,6 +1350,316 @@ class FiberDumpCounters(gdb.Command):
             print(f"fiber-dump-counters: {error}")
 
 
+# ── Trace ─────────────────────────────────────────────────────────────────────
+
+_TRACE_ARG_TYPES = ["uint", "int", "bool", "enum", "pointer", "fiber", "text"]
+_TRACE_THREAD_KINDS = ["none", "scheduler", "worker", "external"]
+_TRACE_SLOT = 32
+_TRACE_CONTINUATION = 0xFFFF
+_TRACE_INVALID_PROCESSOR = 1 << 10
+
+
+def _trace_state():
+    """Return the silk::Tracer::state gdb.Value; raise when the tracer is not initialized."""
+    state = gdb.parse_and_eval("silk::Tracer::state")
+    if int(state["buffers"]) == 0:
+        raise RuntimeError("the tracer is not initialized")
+    return state
+
+
+def _trace_schema(state):
+    """Return {event id: (name, slot count, [(name, type, lane, shift, bits, enum names)])} from the providers."""
+    events = {}
+    provider = state["providers"]
+    while int(provider):
+        fields = provider.dereference()
+        for i in range(int(fields["eventCount"])):
+            event = fields["events"][i]
+            args = []
+            for j in range(int(event["argCount"])):
+                arg = event["args"][j]
+                enum_names = [arg["enumNames"][k].string() for k in range(int(arg["enumCount"]))]
+                args.append(
+                    (
+                        arg["name"].string(),
+                        _TRACE_ARG_TYPES[int(arg["type"])],
+                        int(arg["lane"]),
+                        int(arg["shift"]),
+                        int(arg["bits"]),
+                        enum_names,
+                    )
+                )
+            events[int(event["id"])] = (event["name"].string(), int(event["slotCount"]), args)
+        provider = fields["next"]
+    return events
+
+
+def _trace_buffers(state):
+    """Yield (index, kind, processor, thread id, words address, slot mask, write index) of every ring."""
+    for index in range(int(state["bufferCount"])):
+        buffer = state["buffers"][index]
+        yield (
+            index,
+            _TRACE_THREAD_KINDS[int(buffer["threadKind"])],
+            int(buffer["processorNumber"]),
+            int(buffer["threadId"]),
+            int(buffer["words"]),
+            int(buffer["slotMask"]),
+            int(_atomic_load(buffer["writeIndex"])),
+        )
+
+
+def _trace_read_slots(words, mask, first, end):
+    """Read slots [first, end) of a ring as a list of four-word tuples."""
+    capacity = mask + 1
+    data = b""
+    index = first
+    while index < end:
+        position = index & mask
+        chunk = min(end - index, capacity - position)
+        data += _read(words + position * _TRACE_SLOT, chunk * _TRACE_SLOT)
+        index += chunk
+    return list(struct.iter_unpack("<QQQQ", data))
+
+
+def _trace_decode(events, slots):
+    """Decode ring slots into (cycles, cpu, event id, values); orphan continuation slots are skipped."""
+    records = []
+    i = 0
+    while i < len(slots):
+        cycles, word1, word2, word3 = slots[i]
+        event_id = word1 & 0xFFFF
+        if event_id == _TRACE_CONTINUATION:
+            i += 1
+            continue
+        name, slot_count, args = events.get(event_id, ("event%d" % event_id, 1, []))
+        if i + slot_count > len(slots):
+            break
+        lanes = [word1 >> 32, word2, word3, 0, 0, 0]
+        if slot_count == 2:
+            next_word0, _, next_word2, next_word3 = slots[i + 1]
+            lanes[3:] = [next_word0, next_word2, next_word3]
+        values = []
+        for _, arg_type, lane, shift, bits, _ in args:
+            value = lanes[lane] >> shift
+            if bits < 64:
+                value &= (1 << bits) - 1
+            if arg_type == "int" and value >= 1 << (bits - 1):
+                value -= 1 << bits
+            values.append(value)
+        records.append((cycles, (word1 >> 16) & 0xFFFF, event_id, values))
+        i += slot_count
+    return records
+
+
+def _trace_format_fiber(value):
+    counter = value & ((1 << 46) - 1)
+    category = value >> 56
+    text = "%d:%d" % ((value >> 46) & 0x3FF, counter)
+    return text + ("/c%d" % category if category else "")
+
+
+def _trace_format_value(arg, value):
+    _, arg_type, _, _, bits, enum_names = arg
+    if arg_type == "fiber":
+        return _trace_format_fiber(value)
+    if arg_type == "pointer":
+        return "0x%x" % value
+    if arg_type == "enum":
+        return enum_names[value] if value < len(enum_names) else str(value)
+    if arg_type == "bool":
+        return "true" if value else "false"
+    if arg_type == "text":
+        return value.to_bytes(8, "little").rstrip(b"\0").decode("ascii", "replace")
+    if arg_type == "uint" and bits == 16 and value == _TRACE_INVALID_PROCESSOR:
+        return "-"
+    return str(value)
+
+
+def _trace_parse_fiber(text):
+    cpu, _, rest = text.partition(":")
+    counter, _, category = rest.partition("/c")
+    return int(counter) | int(cpu) << 46 | int(category or 0) << 56
+
+
+def _dump_trace(last, cpu, fiber):
+    state = _trace_state()
+    events = _trace_schema(state)
+    frequency = int(state["tscFrequency"]) or 1
+
+    merged = []
+    for index, kind, processor, thread_id, words, mask, write_index in _trace_buffers(state):
+        if write_index == 0:
+            continue
+        if cpu is not None and not (kind == "scheduler" and processor == cpu):
+            continue
+        capacity = mask + 1
+        # A fiber filter scans the whole ring; otherwise the newest records of each ring suffice.
+        take = min(write_index, capacity if fiber is not None else min(capacity, 2 * last + 1))
+        label = "cpu%d" % processor if kind == "scheduler" else "%s%d" % (kind, thread_id)
+        for cycles, record_cpu, event_id, values in _trace_decode(
+            events, _trace_read_slots(words, mask, write_index - take, write_index)
+        ):
+            name, _, args = events.get(event_id, ("event%d" % event_id, 1, []))
+            if fiber is not None and fiber not in [v for a, v in zip(args, values) if a[1] == "fiber"]:
+                continue
+            merged.append((cycles, label, record_cpu, name, args, values))
+
+    merged.sort(key=lambda record: record[0])
+    merged = merged[-last:]
+    if not merged:
+        print("(no trace records)")
+        return
+
+    newest = merged[-1][0]
+    for cycles, label, record_cpu, name, args, values in merged:
+        text = " ".join("%s=%s" % (arg[0], _trace_format_value(arg, value)) for arg, value in zip(args, values))
+        print("%14.3f us  %-16s @%-3d %-18s %s" % ((cycles - newest) * 1e6 / frequency, label, record_cpu, name, text))
+
+
+def _save_trace(path):
+    """Write the rings in the Tracer::dump format; works on a core, where no code can run."""
+    state = _trace_state()
+    frequency = int(state["tscFrequency"])
+    anchor = state["initializeAnchor"]
+    buffers = list(_trace_buffers(state))
+
+    with open(path, "wb") as out:
+        out.write(b"SILKTRC\0")
+        out.write(struct.pack("<II", 1, len(buffers)))
+        out.write(struct.pack("<Q", frequency))
+        out.write(struct.pack("<QQQ", int(anchor["cycles"]), int(anchor["monotonicNs"]), int(anchor["realtimeNs"])))
+        out.write(struct.pack("<QQQ", 0, 0, 0))
+        out.write(struct.pack("<Q", 0))
+
+        provider = state["providers"]
+        lines = []
+        while int(provider):
+            fields = provider.dereference()
+            lines.append("provider %s %d %d" % (fields["name"].string(), int(fields["idBase"]), int(fields["eventCount"])))
+            for i in range(int(fields["groupCount"])):
+                group = fields["groups"][i]
+                lines.append("group %d %s" % (int(group["bit"]), group["name"].string()))
+            for i in range(int(fields["eventCount"])):
+                event = fields["events"][i]
+                lines.append(
+                    "event %d %s %d %d %d"
+                    % (int(event["id"]), event["name"].string(), int(event["group"]), int(event["slotCount"]), int(event["argCount"]))
+                )
+                for j in range(int(event["argCount"])):
+                    arg = event["args"][j]
+                    line = "arg %s %d %d %d %d" % (
+                        arg["name"].string(), int(arg["type"]), int(arg["lane"]), int(arg["shift"]), int(arg["bits"]))
+                    enum_names = [arg["enumNames"][k].string() for k in range(int(arg["enumCount"]))]
+                    if enum_names:
+                        line += " " + ",".join(enum_names)
+                    lines.append(line)
+            provider = fields["next"]
+        lines.append("end")
+        out.write(("\n".join(lines) + "\n").encode())
+
+        for index, kind, processor, thread_id, words, mask, write_index in buffers:
+            capacity = mask + 1
+            first = write_index - min(write_index, capacity)
+            buffer = state["buffers"][index]
+            out.write(
+                struct.pack(
+                    "<QQQQiHBB",
+                    first,
+                    write_index - first,
+                    capacity,
+                    int(buffer["ownerStartIndex"]),
+                    thread_id,
+                    processor,
+                    _TRACE_THREAD_KINDS.index(kind),
+                    0,
+                )
+            )
+            index_at = first
+            while index_at < write_index:
+                position = index_at & mask
+                chunk = min(write_index - index_at, capacity - position)
+                out.write(_read(words + position * _TRACE_SLOT, chunk * _TRACE_SLOT))
+                index_at += chunk
+            out.write(struct.pack("<Q", first))
+    print("fiber-trace-save: wrote %s" % path)
+
+
+class FiberDumpTrace(gdb.Command):
+    """fiber-dump-trace [--last N] [--cpu C] [--fiber CPU:COUNTER]
+
+    Print the newest trace records of every thread ring merged by time, newest last (default 50).
+    Times are relative to the newest record. --cpu keeps one scheduler thread's ring; --fiber keeps
+    the records that name the fiber and scans whole rings. Works on a live process and on a core.
+    """
+
+    def __init__(self):
+        super().__init__("fiber-dump-trace", gdb.COMMAND_USER)
+
+    def invoke(self, arg, from_tty):
+        last = 50
+        cpu = None
+        fiber = None
+        words = arg.split()
+        try:
+            for i in range(0, len(words), 2):
+                if words[i] == "--last":
+                    last = int(words[i + 1])
+                elif words[i] == "--cpu":
+                    cpu = int(words[i + 1])
+                elif words[i] == "--fiber":
+                    fiber = _trace_parse_fiber(words[i + 1])
+                else:
+                    raise ValueError(words[i])
+        except (ValueError, IndexError) as error:
+            print("fiber-dump-trace: bad argument %s" % error)
+            return
+
+        try:
+            _dump_trace(last, cpu, fiber)
+        except (RuntimeError, gdb.error, gdb.MemoryError) as error:
+            print("fiber-dump-trace: %s" % error)
+
+
+class FiberTraceGroups(gdb.Command):
+    """fiber-trace-groups [MASK]
+
+    Print the enabled trace group mask, or set it in a live process (0 disables tracing).
+    """
+
+    def __init__(self):
+        super().__init__("fiber-trace-groups", gdb.COMMAND_USER)
+
+    def invoke(self, arg, from_tty):
+        try:
+            state = _trace_state()
+            mask_address = int(state["groupMask"].address)
+            if arg.strip():
+                gdb.selected_inferior().write_memory(mask_address, struct.pack("<Q", int(arg.strip(), 0)))
+            print("trace groups: 0x%x" % _u64(mask_address))
+        except (RuntimeError, ValueError, gdb.error) as error:
+            print("fiber-trace-groups: %s" % error)
+
+
+class FiberTraceSave(gdb.Command):
+    """fiber-trace-save PATH
+
+    Write every trace ring to PATH in the Tracer::dump format, for ./bb trace show / stats / perfetto.
+    """
+
+    def __init__(self):
+        super().__init__("fiber-trace-save", gdb.COMMAND_USER)
+
+    def invoke(self, arg, from_tty):
+        if not arg.strip():
+            print("fiber-trace-save: PATH is required")
+            return
+        try:
+            _save_trace(arg.strip())
+        except (RuntimeError, OSError, gdb.error, gdb.MemoryError) as error:
+            print("fiber-trace-save: %s" % error)
+
+
 # ── Register commands ─────────────────────────────────────────────────────────
 
 FiberList()
@@ -1356,6 +1670,9 @@ FiberDumpSleep()
 FiberDumpUring()
 FiberDumpScheduler()
 FiberDumpCounters()
+FiberDumpTrace()
+FiberTraceGroups()
+FiberTraceSave()
 
 print("fiber.py loaded -- commands:")
 print("  fiber-list [--proxy]")
@@ -1366,3 +1683,6 @@ print("  fiber-dump-sleep [cpu]")
 print("  fiber-dump-uring [cpu]")
 print("  fiber-dump-scheduler")
 print("  fiber-dump-counters [cpu]")
+print("  fiber-dump-trace [--last N] [--cpu C] [--fiber CPU:COUNTER]")
+print("  fiber-trace-groups [MASK]")
+print("  fiber-trace-save PATH")

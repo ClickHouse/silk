@@ -31,6 +31,8 @@ int main(int argc, char ** argv)
     bool countersRequested = false;
     bool cpuAdjustDisabled = false;
     bool verbose = false;
+    std::string traceGroups;
+    std::string traceOut;
 
     cxxopts::Options cli("fibers-simulator", "fiber scheduler workload simulator");
 
@@ -42,6 +44,8 @@ int main(int argc, char ** argv)
         ("param",          "override a config param (name=value, repeatable)", cxxopts::value<std::vector<std::string>>(paramArgs))
         ("print-counters", "print scheduler latency and counters",            cxxopts::value<bool>(countersRequested))
         ("disable-cpu-adjust", "pin the scheduler CPU width at full",    cxxopts::value<bool>(cpuAdjustDisabled))
+        ("trace-groups",   "enable trace groups: names, all, or a mask",              cxxopts::value<std::string>(traceGroups))
+        ("trace-out",      "write the trace rings to this file at exit",      cxxopts::value<std::string>(traceOut))
         ("v,verbose",      "enable debug logging",                            cxxopts::value<bool>(verbose))
         ("h,help",         "print help");
     // clang-format on
@@ -109,6 +113,10 @@ int main(int argc, char ** argv)
 
     silk::FiberScheduler::Options options{.enableProfiler = countersRequested, .disableCpuAdjust = cpuAdjustDisabled};
     silk::FiberScheduler::initialize(&options);
+    if (!traceGroups.empty())
+    {
+        enableTraceGroups(traceGroups.c_str());
+    }
 
     executor.execute(pipeline.get());
 
@@ -138,6 +146,11 @@ int main(int argc, char ** argv)
     }
 
     printf("}\n");
+
+    if (!traceOut.empty())
+    {
+        writeTraceDump(traceOut.c_str());
+    }
 
     silk::FiberScheduler::destroy();
     silk::destroy();

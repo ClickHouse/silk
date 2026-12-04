@@ -699,6 +699,9 @@ static void runServer(int argc, char ** argv)
 {
     ServerConfig cfg;
     bool verbose = false;
+    std::string traceGroups;
+    std::string traceOut;
+    uint32_t traceSlots = 0;
 
     cxxopts::Options cli("net-perf server", "net-perf server options");
 
@@ -712,6 +715,9 @@ static void runServer(int argc, char ** argv)
         ("msg-size",       "echo message size in bytes",                                                    cxxopts::value<uint32_t>(cfg.msgSize))
         ("delay",          "server-side delay per message (e.g. 1ms, 100us)",                               cxxopts::value<std::string>(delayStr))
         ("print-counters", "enable per-CPU profiler and include counters in the JSON report",               cxxopts::value<bool>(cfg.printCounters))
+        ("trace-groups",   "enable trace groups: names, all, or a mask",                                            cxxopts::value<std::string>(traceGroups))
+        ("trace-out",      "write the trace rings to this file at exit",                                    cxxopts::value<std::string>(traceOut))
+        ("trace-slots",    "slots per trace ring, 0 for the default",                                       cxxopts::value<uint32_t>(traceSlots))
         ("v,verbose",      "enable debug logging",                                                          cxxopts::value<bool>(verbose))
         ;
     // clang-format on
@@ -740,7 +746,15 @@ static void runServer(int argc, char ** argv)
 
     silk::initialize();
     silk::FiberScheduler::Options options{.enableProfiler = cfg.printCounters};
+    if (traceSlots)
+    {
+        options.traceBufferSlots = traceSlots;
+    }
     silk::FiberScheduler::initialize(&options);
+    if (!traceGroups.empty())
+    {
+        enableTraceGroups(traceGroups.c_str());
+    }
 
     SILK_INFO("starting server on %s:%u", cfg.host.c_str(), cfg.port);
 
@@ -761,6 +775,11 @@ static void runServer(int argc, char ** argv)
         printf(",");
         printCounters();
         printf("}\n");
+    }
+
+    if (!traceOut.empty())
+    {
+        writeTraceDump(traceOut.c_str());
     }
 
     silk::FiberScheduler::destroy();

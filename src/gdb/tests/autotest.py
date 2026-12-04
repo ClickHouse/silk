@@ -13,6 +13,7 @@ Exits GDB with code 0 on success, 1 on any failure.
 """
 
 import gdb
+import os
 import re
 
 # GDB Python scripts share a single interpreter namespace.  _fiber_val is
@@ -191,6 +192,46 @@ def _run_tests():
     _check(
         "must be an integer" in out, "fiber-dump-counters: rejects a non-integer cpu"
     )
+
+    # ── fiber-dump-trace / fiber-trace-save / fiber-trace-groups ─────────────────
+
+    if not bool(gdb.parse_and_eval("gdbTestTraceProbes")):
+        # Built with bb configure --no-trace: the scheduler emits no events to read.
+        print("PASS: fiber-dump-trace: skipped, probes compiled out")
+        return
+
+    out = gdb.execute("fiber-dump-trace --last 2000", to_string=True)
+    creates = re.findall(r"FiberCreate\s+fiber=(\S+)", out)
+    _check(
+        len(creates) >= N_WAITERS + N_SLEEPERS + 2,
+        f"fiber-dump-trace: FiberCreate for every started fiber, got {len(creates)}",
+        dump=out,
+    )
+    _check("FiberRun" in out and "FiberSwitchOut" in out, "fiber-dump-trace: runs and switch-outs", dump=out)
+
+    if creates:
+        out = gdb.execute(f"fiber-dump-trace --fiber {creates[0]}", to_string=True)
+        lines = [line for line in out.splitlines() if line.strip()]
+        _check(
+            lines and all(f"fiber={creates[0]}" in line for line in lines),
+            f"fiber-dump-trace --fiber: only the records of {creates[0]}",
+            dump=out,
+        )
+
+    out = gdb.execute("fiber-dump-trace --last x", to_string=True)
+    _check("bad argument" in out, "fiber-dump-trace: rejects a bad count")
+
+    path = "build/tmp/gdb-test.trace"
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    out = gdb.execute(f"fiber-trace-save {path}", to_string=True)
+    with open(path, "rb") as dump:
+        magic = dump.read(8)
+    _check(magic == b"SILKTRC\0", "fiber-trace-save: writes a dump", dump=out)
+
+    out = gdb.execute("fiber-trace-groups", to_string=True)
+    _check("0xffffffffffffffff" in out, "fiber-trace-groups: shows the mask", dump=out)
+    out = gdb.execute("fiber-trace-groups 0x9", to_string=True)
+    _check("0x9" in out, "fiber-trace-groups: sets the mask", dump=out)
 
 
 # Fiber counts created by gdb-test.cpp.
