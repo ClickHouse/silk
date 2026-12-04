@@ -23,7 +23,7 @@ CpuController::Decision CpuController::evaluateWindow(
     // A backlogged window is a width shortage the backlog stamp cannot see - a closed
     // loop of dependent wakes touches empty between bursts, so its queueing shows as
     // wait time, never as backlog age.
-    else if (state->backlogCount >= GROW_BACKLOG_COUNT)
+    else if (!isLatencyPolicy() && state->backlogCount >= GROW_BACKLOG_COUNT)
     {
         state->lowWindowCount = 0;
 
@@ -79,6 +79,53 @@ void CpuController::evaluateShrink(
 
     decision->action = Action::SHRINK;
     decision->width = prefixIndex;
+}
+
+void CpuController::initialize(uint64_t windowCycles_, uint64_t latencyTargetCycles_, uint64_t growPaceCycles_) noexcept
+{
+    windowCycles = windowCycles_;
+    latencyTargetCycles = latencyTargetCycles_;
+    latencyIntervalCycles = LATENCY_INTERVAL_TARGETS * latencyTargetCycles_;
+    growPaceCycles = latencyTargetCycles_ ? growPaceCycles_ : windowCycles_;
+}
+
+CpuController::Decision CpuController::countReadyWait(
+    CpuController::Window * state, uint64_t waitCycles, uint16_t width, uint16_t widthTotal, uint64_t nowCycles) noexcept
+{
+    Decision decision;
+
+    if (!state->latencyIntervalStartCycles)
+    {
+        state->latencyIntervalStartCycles = nowCycles;
+    }
+
+    ++state->readyWaitCount;
+
+    if (waitCycles > latencyTargetCycles)
+    {
+        ++state->lateWaitCount;
+    }
+
+    if (nowCycles - state->latencyIntervalStartCycles < latencyIntervalCycles)
+    {
+        return decision;
+    }
+
+    // A late share past a quarter grows the width by that share - a fully late interval
+    // doubles it; a serial chain dispatches each fiber right after its waker and stays narrow.
+    bool late = state->readyWaitCount >= LATENCY_MIN_WAIT_COUNT && state->lateWaitCount * LATE_SHARE_DIVISOR > state->readyWaitCount;
+    if (late && approveGrow(width, widthTotal, nowCycles))
+    {
+        // The rounded-up share of width is at most width, so it fits the width type.
+        uint64_t count = (uint64_t(width) * state->lateWaitCount + state->readyWaitCount - 1) / state->readyWaitCount;
+        decision.action = Action::GROW;
+        decision.count = static_cast<uint16_t>(count);
+    }
+
+    state->latencyIntervalStartCycles = nowCycles;
+    state->readyWaitCount = 0;
+    state->lateWaitCount = 0;
+    return decision;
 }
 
 } // namespace silk

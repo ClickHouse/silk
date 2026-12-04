@@ -106,6 +106,16 @@ struct LatencyReport
 class FiberScheduler
 {
 public:
+    /** How the scheduler decides to widen its processor prefix. */
+    enum class CpuWidthPolicy : uint8_t
+    {
+        /** Widen on ready-queue backlog: excess dispatch depth or a queue non-empty for a window. */
+        OCCUPANCY,
+
+        /** Widen when too many fibers waited in a ready queue longer than Options::latencyTargetNs. */
+        LATENCY,
+    };
+
     /**
      * Optional knobs passed to initialize.  Add fields with defaults to extend
      * without changing the API.
@@ -172,6 +182,25 @@ public:
         // while stealing stays active. Set to measure static-width baselines under
         // a fixed CPU set. Production should leave this off.
         bool disableCpuAdjust = false;
+
+        // How the prefix widens. LATENCY measures each fiber's ready-queue wait while
+        // its processor is awake and widens when more than a quarter of the waits of
+        // an interval (ten latency targets) exceed latencyTargetNs, by that share of
+        // the current width. Fibers queued behind a fiber that has held its processor
+        // for ten latency targets are taken by the standby without widening the
+        // prefix. growPaceNs is the fleet-wide minimum gap between two widenings under
+        // LATENCY; OCCUPANCY paces by maxWaitNs and ignores both. The target bounds
+        // the per-dispatch ready wait the controller reacts to, not an end-to-end
+        // latency: a closed loop with a large target can settle on too few processors.
+        CpuWidthPolicy cpuWidthPolicy = CpuWidthPolicy::OCCUPANCY;
+        uint32_t latencyTargetNs = 20'000;
+        uint32_t growPaceNs = 500'000;
+
+        // The latency knobs above in TSC cycles, and the hold that counts as a hog -
+        // derived by initialize, any input values are overwritten.
+        uint64_t latencyTargetCycles = 0;
+        uint64_t growPaceCycles = 0;
+        uint64_t holdLimitCycles = 0;
 
         // Optional per-fiber context-switch hooks. fiberResume fires on the
         // thread about to run the fiber, immediately before control enters it
@@ -775,12 +804,14 @@ private:
     static bool runServiceLoop(ProcessorState * processor, uint64_t waitNs, CpuTimer * timer) noexcept;
     static bool runStealLoop(ProcessorState * processor, uint64_t idleSinceCycles, CpuTimer * timer) noexcept;
     static bool parkProcessor(ProcessorState * processor, uint64_t waitNs, bool deadlineBounded, CpuTimer * timer) noexcept;
-    static bool startProcessor(ProcessorState * producer, uint16_t prefixCount, uint64_t nowCycles) noexcept;
-    static bool sweepBacklog(ProcessorState * processor) noexcept;
+    static bool startProcessors(ProcessorState * producer, uint16_t prefixCount, uint16_t count, uint64_t nowCycles) noexcept;
+    static void countReadyWait(ProcessorState * processor, uint64_t waitCycles, uint64_t nowCycles) noexcept;
+    static bool sweepBacklog(ProcessorState * processor, bool * activate) noexcept;
     static void adjustPrefix(ProcessorState * processor, uint64_t nowCycles) noexcept;
     static void adjustPrefixSlow(ProcessorState * processor, uint64_t nowCycles, uint16_t prefixCount) noexcept;
     static void growPrefix(ProcessorState * producer, ProcessorState * target) noexcept;
     static void growPrefixSlow(ProcessorState * producer, ProcessorState * target, uint16_t prefixCount) noexcept;
+    static bool isHeldPastTarget(ProcessorState * processor, uint64_t nowCycles) noexcept;
     static bool handleReadyQueue(ProcessorState * processor, CpuTimer * timer) noexcept;
     static bool handleCompletionQueue(ProcessorState * processor) noexcept;
     static bool handleCompletionQueueSlow(ProcessorState * processor) noexcept;

@@ -814,9 +814,18 @@ void FiberScheduler::initialize(const Options * userOptions) noexcept
     options.ioUringFlushTimeoutCycles = Tsc::nanosecondsToCycles(options.ioUringFlushTimeout);
     options.backlogAgeCycles = Tsc::nanosecondsToCycles(options.maxWaitNs);
     options.spinThresholdCycles = Tsc::nanosecondsToCycles(options.spinThresholdNs);
+    options.latencyTargetCycles = 0;
+    options.growPaceCycles = Tsc::nanosecondsToCycles(options.growPaceNs);
+
+    if (options.cpuWidthPolicy == CpuWidthPolicy::LATENCY)
+    {
+        SILK_ASSERT(options.latencyTargetNs > 0);
+        options.latencyTargetCycles = Tsc::nanosecondsToCycles(options.latencyTargetNs);
+        options.holdLimitCycles = HOLD_LIMIT_TARGETS * options.latencyTargetCycles;
+    }
 
     scheduler = new SchedulerState();
-    scheduler->cpuController.initialize(options.backlogAgeCycles);
+    scheduler->cpuController.initialize(options.backlogAgeCycles, options.latencyTargetCycles, options.growPaceCycles);
 
     scheduler->waiterTable = std::make_unique<WaitStack[]>(options.waiterTableSize);
     scheduler->waiterTableMask = options.waiterTableSize - 1;
@@ -1239,7 +1248,7 @@ FiberScheduler::ProcessorState * FiberScheduler::enqueueReady(ProcessorState * p
 {
     if (!fiber->isProxyFiber)
     {
-        if (options.enableProfiler)
+        if (options.enableProfiler || options.latencyTargetCycles)
         {
             fiber->submitTimestamp = Tsc::getCycles();
         }
@@ -1928,11 +1937,12 @@ bool FiberScheduler::parkProcessor(ProcessorState * processor, uint64_t waitNs, 
     {
         // Pre-park sweep behind the fence - a hit aborts the park and the steal loop
         // takes it. A standby hit self-activates; the next poller was appointed first.
-        if (sweepBacklog(processor))
+        bool activate = false;
+        if (sweepBacklog(processor, &activate))
         {
-            if (standby)
+            if (standby && activate)
             {
-                startProcessor(processor, processor->prefixIndex, Tsc::getCycles());
+                startProcessors(processor, processor->prefixIndex, 1, Tsc::getCycles());
             }
 
             parking = false;
@@ -1951,6 +1961,16 @@ bool FiberScheduler::parkProcessor(ProcessorState * processor, uint64_t waitNs, 
 
         parkExpired = processor->parkThread(waitNs, timer);
 
+        // A park restarts the latency interval - waits counted before it describe a load
+        // that is gone, as an overrun window is no valid shrink sample.
+        if (options.latencyTargetCycles)
+        {
+            processor->window.awakeSinceCycles = Tsc::getCycles();
+            processor->window.latencyIntervalStartCycles = 0;
+            processor->window.readyWaitCount = 0;
+            processor->window.lateWaitCount = 0;
+        }
+
         // A park cut short by arriving work is a rewarded wait; an expiry is classified after the drain.
         if (!parkExpired)
         {
@@ -1963,7 +1983,7 @@ bool FiberScheduler::parkProcessor(ProcessorState * processor, uint64_t waitNs, 
     return parkExpired;
 }
 
-bool FiberScheduler::sweepBacklog(ProcessorState * processor) noexcept
+bool FiberScheduler::sweepBacklog(ProcessorState * processor, bool * activate) noexcept
 {
     if (options.disableWorkStealing)
     {
@@ -1994,14 +2014,23 @@ bool FiberScheduler::sweepBacklog(ProcessorState * processor) noexcept
             continue;
         }
 
-        // The observation also arms backlog enqueued at full width - producers only
-        // stamp below it; a hit restarts the age, the sweeper is about to take the
-        // backlog.
-        if (growApproved && !neighbor->readyQueue.empty())
+        // Under the latency policy an owner held past the target is the aged backlog, as
+        // at the stall door. Otherwise the observation also arms backlog enqueued at full
+        // width - producers only stamp below it; a hit restarts the age, the sweeper is
+        // about to take the backlog.
+        if (scheduler->cpuController.isLatencyPolicy())
+        {
+            if (!neighbor->readyQueue.empty() && isHeldPastTarget(neighbor, nowCycles))
+            {
+                return true;
+            }
+        }
+        else if (growApproved && !neighbor->readyQueue.empty())
         {
             if (scheduler->cpuController.observeBacklog(&neighbor->backlogSinceCycles, nowCycles))
             {
                 neighbor->backlogSinceCycles.store(nowCycles, std::memory_order_relaxed);
+                *activate = true;
                 return true;
             }
         }
@@ -2015,12 +2044,14 @@ bool FiberScheduler::sweepBacklog(ProcessorState * processor) noexcept
             {
                 if (neighbor->cqReady())
                 {
+                    *activate = true;
                     return true;
                 }
 
                 uint64_t sleepDeadline = neighbor->sleepDeadlineCycles.load(std::memory_order_relaxed);
                 if (sleepDeadline != 0 && nowCycles >= sleepDeadline)
                 {
+                    *activate = true;
                     return true;
                 }
             }
@@ -2030,45 +2061,77 @@ bool FiberScheduler::sweepBacklog(ProcessorState * processor) noexcept
     return false;
 }
 
-bool FiberScheduler::startProcessor(ProcessorState * producer, uint16_t prefixCount, uint64_t nowCycles) noexcept
+bool FiberScheduler::startProcessors(ProcessorState * producer, uint16_t prefixCount, uint16_t count, uint64_t nowCycles) noexcept
 {
-    // Claim the one growth per window - every door passes here, so the pace holds and
+    // Claim the one growth per pace - every door passes here, so the pace holds and
     // the growth stamp is monotonic; a claim burned by the width CAS losing its race
-    // costs one window of growth.
+    // costs one pace of growth.
     if (!scheduler->cpuController.claimGrow(nowCycles))
     {
         return false;
     }
 
+    uint16_t width = std::min<uint16_t>(prefixCount + count, scheduler->prefixTotal);
+
     // Appoint the next poller before the width moves - the timed observer never
     // lapses; a lost race costs one spurious doorbell.
-    if (prefixCount + 1 < scheduler->prefixTotal)
+    if (width < scheduler->prefixTotal)
     {
-        producer->postWakeup(&scheduler->processorState[scheduler->prefixOrder[prefixCount + 1]]);
+        producer->postWakeup(&scheduler->processorState[scheduler->prefixOrder[width]]);
     }
 
-    // Widen the prefix from the expected width by one; false when the width moved.
-    if (!scheduler->prefixCount.compare_exchange_weak(prefixCount, prefixCount + 1, std::memory_order_relaxed))
+    // Widen the prefix from the expected width; false when the width moved.
+    if (!scheduler->prefixCount.compare_exchange_weak(prefixCount, width, std::memory_order_relaxed))
     {
         return false;
     }
 
-
-    Perf::getSimpleCounter(simpleCounters[SCHEDULER_THREAD_GROW], producer->number).increment();
-
-    // Ring the started processor - its steal loop finds and re-homes the work; a
+    // Ring the started processors - their steal loops find and re-home the work; a
     // self-activating standby is already awake and needs no doorbell.
-    ProcessorState * started = &scheduler->processorState[scheduler->prefixOrder[prefixCount]];
-
-    if (started != producer)
+    bool rang = false;
+    for (uint16_t index = prefixCount; index < width; ++index)
     {
-        Perf::getSimpleCounter(simpleCounters[SCHEDULER_THREAD_WAKED], producer->number).increment();
+        Perf::getSimpleCounter(simpleCounters[SCHEDULER_THREAD_GROW], producer->number).increment();
 
-        producer->enqueueWakeup(started);
+        ProcessorState * started = &scheduler->processorState[scheduler->prefixOrder[index]];
+        if (started != producer)
+        {
+            Perf::getSimpleCounter(simpleCounters[SCHEDULER_THREAD_WAKED], producer->number).increment();
+            producer->enqueueWakeup(started);
+            rang = true;
+        }
+    }
+
+    if (rang)
+    {
         producer->submitIo(true);
     }
 
     return true;
+}
+
+void FiberScheduler::countReadyWait(ProcessorState * processor, uint64_t waitCycles, uint64_t nowCycles) noexcept
+{
+    if (options.disableWorkStealing || options.disableCpuAdjust)
+    {
+        return;
+    }
+
+    // Only a prefix member below full width meters its waits - a stolen fiber is the
+    // thief's, which is a member.
+    uint16_t prefixCount = scheduler->prefixCount.load(std::memory_order_relaxed);
+    if (processor->prefixIndex >= prefixCount || prefixCount == scheduler->prefixTotal)
+    {
+        return;
+    }
+
+    CpuController::Decision decision
+        = scheduler->cpuController.countReadyWait(&processor->window, waitCycles, prefixCount, scheduler->prefixTotal, nowCycles);
+
+    if (decision.action == CpuController::Action::GROW)
+    {
+        startProcessors(processor, prefixCount, decision.count, nowCycles);
+    }
 }
 
 void FiberScheduler::adjustPrefix(ProcessorState * processor, uint64_t nowCycles) noexcept
@@ -2102,7 +2165,7 @@ FiberScheduler::adjustPrefixSlow(ProcessorState * processor, uint64_t nowCycles,
 
     if (decision.action == CpuController::Action::GROW)
     {
-        startProcessor(processor, prefixCount, nowCycles);
+        startProcessors(processor, prefixCount, 1, nowCycles);
         return;
     }
 
@@ -2141,7 +2204,22 @@ FiberScheduler::growPrefixSlow(ProcessorState * producer, ProcessorState * targe
     // one processor per target per window.
     uint64_t nowCycles = Tsc::getCycles();
 
-    if (!scheduler->cpuController.observeBacklog(&target->backlogSinceCycles, nowCycles))
+    // Under the latency policy a dispatching owner meters its waits itself; a target whose
+    // running fiber has held it past the target makes the fiber just queued from another
+    // processor wait past it. A fiber that queues onto its own processor is the holder,
+    // about to yield it.
+    if (scheduler->cpuController.isLatencyPolicy())
+    {
+        // A hold is transient: the standby steals the queued fibers without moving the
+        // width, so the prefix does not stay spread after the holder yields.
+        if (producer != target && isHeldPastTarget(target, nowCycles))
+        {
+            producer->postWakeup(&scheduler->processorState[scheduler->prefixOrder[prefixCount]]);
+        }
+
+        return;
+    }
+    else if (!scheduler->cpuController.observeBacklog(&target->backlogSinceCycles, nowCycles))
     {
         return;
     }
@@ -2151,10 +2229,18 @@ FiberScheduler::growPrefixSlow(ProcessorState * producer, ProcessorState * targe
         return;
     }
 
-    if (startProcessor(producer, prefixCount, nowCycles))
+    if (startProcessors(producer, prefixCount, 1, nowCycles))
     {
         target->backlogSinceCycles.store(nowCycles, std::memory_order_relaxed);
     }
+}
+
+bool FiberScheduler::isHeldPastTarget(ProcessorState * processor, uint64_t nowCycles) noexcept
+{
+    // A fiber started after nowCycles was read holds nothing yet - without the order
+    // check the unsigned age would wrap.
+    uint64_t runningSinceCycles = processor->runningSinceCycles.load(std::memory_order_relaxed);
+    return runningSinceCycles && runningSinceCycles < nowCycles && nowCycles - runningSinceCycles >= options.holdLimitCycles;
 }
 
 bool FiberScheduler::handleReadyQueue(ProcessorState * processor, CpuTimer * timer) noexcept
@@ -2507,6 +2593,19 @@ void FiberScheduler::runFiber(Fiber * fiber, CpuTimer * timer) noexcept
         }
 
         timer->reset(simpleCounters[SCHEDULER_USER_TIME], fiber->processorNumber);
+
+        // The reset read the run start. Only the wait while the processor was awake is
+        // queueing - a wider prefix cannot cut the wake latency of a parked processor.
+        if (options.latencyTargetCycles)
+        {
+            processor->runningSinceCycles.store(timer->startedCycles, std::memory_order_relaxed);
+
+            uint64_t queuedCycles = std::max(fiber->submitTimestamp, processor->window.awakeSinceCycles);
+            if (timer->startedCycles > queuedCycles)
+            {
+                countReadyWait(processor, timer->startedCycles - queuedCycles, timer->startedCycles);
+            }
+        }
     }
 
     threadFiber = fiber;
@@ -2539,6 +2638,11 @@ void FiberScheduler::runFiber(Fiber * fiber, CpuTimer * timer) noexcept
         }
 
         timer->reset(simpleCounters[SCHEDULER_SYSTEM_TIME], fiber->processorNumber);
+
+        if (options.latencyTargetCycles)
+        {
+            processor->runningSinceCycles.store(0, std::memory_order_relaxed);
+        }
     }
 
     // Submit any SQEs the fiber enqueued. On the per-CPU scheduler thread
