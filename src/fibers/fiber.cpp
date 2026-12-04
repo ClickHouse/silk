@@ -928,7 +928,7 @@ void FiberScheduler::initialize(const Options * userOptions) noexcept
     if (Tracer::COMPILED)
     {
         Error error;
-        r = Tracer::registerProvider(&Scheduler::provider, &error);
+        r = Tracer::registerSilkProvider(&Scheduler::provider, &error);
         SILK_ASSERT(!r, "could not register the scheduler trace provider: r=%d %s", r, error.format().data());
     }
 

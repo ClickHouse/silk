@@ -53,6 +53,11 @@ SILK_TRACE_DECLARE_PROVIDER(TraceTwice, 0x6000, TRACE_TWICE_GROUPS, TRACE_TWICE_
 #define TRACE_NAME_CLASH_GROUPS(x) x(alpha, 43)
 #define TRACE_NAME_CLASH_EVENTS(x) x(NameClash, alpha, (), ())
 SILK_TRACE_DECLARE_PROVIDER(TraceNameClash, 0x4000, TRACE_NAME_CLASH_GROUPS, TRACE_NAME_CLASH_EVENTS)
+// Application providers on silk's pages: refused whatever their name.
+#define TRACE_SILK_PAGE_GROUPS(x) x(SILKPAGE, 44)
+#define TRACE_SILK_PAGE_EVENTS(x) x(SilkPage, SILKPAGE, (), ())
+SILK_TRACE_DECLARE_PROVIDER(TraceSchedulerPage, 0x0000, TRACE_SILK_PAGE_GROUPS, TRACE_SILK_PAGE_EVENTS)
+SILK_TRACE_DECLARE_PROVIDER(TraceTracerPage, 0xF000, TRACE_SILK_PAGE_GROUPS, TRACE_SILK_PAGE_EVENTS)
 
 static constexpr uint64_t ALL_TEST_GROUPS = TraceTest::Empty::GROUP_MASK | TraceTest::Sequence::GROUP_MASK;
 
@@ -259,6 +264,8 @@ TEST_F(TraceTestFixture, SnapshotWhileWriting)
 
     std::atomic<bool> stop{};
     std::atomic<bool> started{};
+    std::atomic<bool> pauseRequested{};
+    std::atomic<bool> paused{};
     int32_t writerThreadId = 0;
     std::thread writer(
         [&]
@@ -267,6 +274,16 @@ TEST_F(TraceTestFixture, SnapshotWhileWriting)
             uint64_t sequence = 0;
             for (; !stop.load(std::memory_order_relaxed); ++sequence)
             {
+                if (pauseRequested.load(std::memory_order_acquire))
+                {
+                    paused.store(true, std::memory_order_release);
+                    while (pauseRequested.load(std::memory_order_acquire))
+                    {
+                        cpuPause();
+                    }
+                    paused.store(false, std::memory_order_release);
+                }
+
                 SILK_TRACE(TraceTest, Sequence, sequence);
                 // Every field of a two-slot record carries the sequence: a torn copy shows mixed values.
                 uint32_t low = uint32_t(sequence);
@@ -274,16 +291,6 @@ TEST_F(TraceTestFixture, SnapshotWhileWriting)
                 if (sequence == 1000)
                 {
                     started.store(true, std::memory_order_release);
-                }
-
-                // Alternate bursts that overwrite the ring during a copy with paced stretches that a copy keeps,
-                // so the checks below see retained records even where a sanitizer slows the dump.
-                if ((sequence / 512) % 2)
-                {
-                    for (uint32_t k = 0; k < 256; ++k)
-                    {
-                        cpuPause();
-                    }
                 }
             }
         });
@@ -293,16 +300,32 @@ TEST_F(TraceTestFixture, SnapshotWhileWriting)
         cpuPause();
     }
 
-    uint64_t wideRecords = 0;
+    // Most copies race the writer, which may overwrite the whole ring during a copy; every tenth copy is taken
+    // with the writer paused, so it must keep two-slot records.
+    uint64_t pausedWideRecords = 0;
     for (uint32_t i = 0; i < 200; ++i)
     {
+        bool pause = i % 10 == 0;
+        if (pause)
+        {
+            pauseRequested.store(true, std::memory_order_release);
+            while (!paused.load(std::memory_order_acquire))
+            {
+                cpuPause();
+            }
+        }
+
         TestDump result = dump();
+        if (pause)
+        {
+            pauseRequested.store(false, std::memory_order_release);
+        }
         const TestBuffer * buffer = findThreadBuffer(result, writerThreadId);
         ASSERT_TRUE(buffer);
         ASSERT_EQ(buffer->badRecords, 0u);
         for (const TestRecord & record : buffer->records)
         {
-            wideRecords += record.eventId == TraceTest::Wide::ID;
+            pausedWideRecords += pause && record.eventId == TraceTest::Wide::ID;
         }
         uint64_t previousSequence = UINT64_MAX;
         for (const TestRecord & record : buffer->records)
@@ -328,8 +351,9 @@ TEST_F(TraceTestFixture, SnapshotWhileWriting)
     stop.store(true, std::memory_order_relaxed);
     writer.join();
 
-    // The checks above ran on retained two-slot records, not on empty copies.
-    ASSERT_GT(wideRecords, 200u);
+    // The checks above ran on retained two-slot records, not only on empty copies: a paused ring of 64 slots keeps
+    // at least 20 records of each kind.
+    ASSERT_GE(pausedWideRecords, 20u * 20u);
 }
 
 TEST_F(TraceTestFixture, RegisterProviderRejectsATakenPage)
@@ -354,6 +378,13 @@ TEST_F(TraceTestFixture, RegisterProviderRejectsATakenPage)
 
     Error twiceError;
     r = Tracer::registerProvider(&TraceTwice::provider, &twiceError);
+    ASSERT_EQ(r, EINVAL);
+
+    Error schedulerPageError;
+    r = Tracer::registerProvider(&TraceSchedulerPage::provider, &schedulerPageError);
+    ASSERT_EQ(r, EINVAL);
+    Error tracerPageError;
+    r = Tracer::registerProvider(&TraceTracerPage::provider, &tracerPageError);
     ASSERT_EQ(r, EINVAL);
 
     // Registering the same provider again does nothing.
@@ -556,10 +587,11 @@ TEST_F(TraceTestFixture, TurnsSingleEventsOff)
     std::vector<std::pair<unsigned, unsigned>> switches;
     for (size_t position = 0; (position = result.schema.find("\nswitch ", position)) != std::string::npos; ++position)
     {
-        unsigned long long cycles;
-        unsigned eventId;
-        unsigned enabled;
-        ASSERT_EQ(sscanf(result.schema.c_str() + position, "\nswitch %llu %u %u", &cycles, &eventId, &enabled), 3);
+        unsigned long long cycles = 0;
+        unsigned eventId = 0;
+        unsigned enabled = 0;
+        int parsed = sscanf(result.schema.c_str() + position, "\nswitch %llu %u %u", &cycles, &eventId, &enabled);
+        ASSERT_EQ(parsed, 3);
         switches.emplace_back(eventId, enabled);
     }
     std::vector<std::pair<unsigned, unsigned>> expected = {
@@ -608,6 +640,40 @@ TEST_F(TraceTestFixture, DumpsTheMaskHistoryAndTheCapture)
     std::vector<uint64_t> expected = {small, small | sequence, sequence, 0};
     ASSERT_EQ(masks, expected);
     ASSERT_EQ(captureCycles, maskCycles[2]);
+}
+
+TEST_F(TraceTestFixture, KeepsTheGroupMaskOfATruncatedHistory)
+{
+    start(64, 1, TraceTest::Small::GROUP_MASK);
+
+    // More switches than the history keeps: the dump starts the retained history with the group mask then.
+    Error error;
+    for (uint32_t i = 0; i < TraceState::MASK_HISTORY_SIZE; ++i)
+    {
+        int r = Tracer::setEvents("Small", i % 2 == 1, &error);
+        ASSERT_EQ(r, 0);
+    }
+
+    TestDump result = dump();
+    int r = Tracer::setEvents("all", true, &error);
+    ASSERT_EQ(r, 0);
+
+    size_t mask = result.schema.find("\nmask ");
+    size_t firstSwitch = result.schema.find("\nswitch ");
+    ASSERT_NE(mask, std::string::npos);
+    ASSERT_NE(firstSwitch, std::string::npos);
+    ASSERT_LT(mask, firstSwitch);
+    ASSERT_EQ(result.schema.find("\nmask ", mask + 1), std::string::npos);
+
+    unsigned long long maskCycles = 0;
+    unsigned long long groups = 0;
+    int parsed = sscanf(result.schema.c_str() + mask, "\nmask %llu %llu", &maskCycles, &groups);
+    ASSERT_EQ(parsed, 2);
+    unsigned long long switchCycles = 0;
+    parsed = sscanf(result.schema.c_str() + firstSwitch, "\nswitch %llu", &switchCycles);
+    ASSERT_EQ(parsed, 1);
+    ASSERT_EQ(groups, TraceTest::Small::GROUP_MASK);
+    ASSERT_EQ(maskCycles, switchCycles);
 }
 
 TEST(TraceBufferSizes, SizesRingsPerThreadKind)

@@ -333,9 +333,9 @@ public:
     /**
      * Add a provider's schema to the dump and its group names to parseGroups. Callable at any time, before or
      * after initialize; registering a provider again does nothing. EINVAL when its idBase is not a page start, its
-     * events overflow the page, a group bit is out of range (an application uses bits FIRST_APPLICATION_GROUP to 63)
-     * or it declares a group twice; EEXIST when its page, a group bit or a group name is taken. Pages 0x0000 and
-     * 0xF000 and group bits below FIRST_APPLICATION_GROUP belong to silk.
+     * events overflow the page or it is one of silk's pages 0x0000 and 0xF000, a group bit is out of range (an
+     * application uses bits FIRST_APPLICATION_GROUP to 63) or it declares a group twice; EEXIST when its page, a
+     * group bit or a group name is taken.
      */
     static int registerProvider(TraceProvider * provider, Error * error) noexcept;
 
@@ -374,8 +374,14 @@ private:
     /** Bind a free external buffer to the calling thread. */
     static TraceBuffer * attachExternalThread() noexcept;
 
-    /** Make the calling thread the owner of buffer and write its ThreadAttach record. */
-    static void bindBuffer(TraceBuffer * buffer, TraceThreadKind kind, uint16_t processorNumber) noexcept;
+    /** Make the calling thread, threadId, the owner of buffer; poolLock is held. */
+    static void bindBuffer(TraceBuffer * buffer, TraceThreadKind kind, uint16_t processorNumber, int32_t threadId) noexcept;
+
+    /** Register one of silk's own providers, which may use silk's pages and group bits. */
+    static int registerSilkProvider(TraceProvider * provider, Error * error) noexcept;
+
+    /** Register a provider; silkProvider allows silk's pages and group bits. */
+    static int addProvider(TraceProvider * provider, bool silkProvider, Error * error) noexcept;
 
     /** Set the mask to (mask & ~clearMask) | setMask atomically with its history entry. */
     static void changeGroups(uint64_t setMask, uint64_t clearMask, bool startsCapture) noexcept;
