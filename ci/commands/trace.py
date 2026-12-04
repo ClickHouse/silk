@@ -1089,10 +1089,19 @@ def _annotations(record: Record) -> list[tuple[str, str]]:
     return display_args(record.event, record.values)
 
 
+# The order of a clipped slice end: after every instant at the same timestamp.
+NEVER_ORDER = 1 << 64
+# A track event: timestamp, order at the timestamp, sequence, track, type, name, arguments, terminating flows.
+_TrackEvent = tuple[
+    int, int, int, int, int, str, list[tuple[str, str]] | None, list[int]
+]
+
+
 @dataclass
 class _Slice:
     """One slice of a track from start_ns to end_ns: its name and arguments, the arguments of its end
-    record, and the flow its start terminates."""
+    record, the flow its start terminates, and the order of its start and end against the instants of a
+    thread track at the same timestamp (twice the slot of the record, odd after it)."""
 
     start_ns: int
     end_ns: int
@@ -1100,47 +1109,47 @@ class _Slice:
     annotations: list[tuple[str, str]]
     end_annotations: list[tuple[str, str]] | None = None
     flow: int | None = None
+    start_order: int = 0
+    end_order: int = 0
 
 
 def _get_fiber_states(
     dump: Dump, facts: "Facts", selection: "Selection"
 ) -> dict[int, list[_Slice]]:
-    """The state slices of each fiber of the selection, from the whole dump, not clipped to the time
-    window: running, ready (to the run, or to the first gap or the end of the dump when no run followed),
-    suspended (to a proven enqueue), or not running when the next state is not proven. A state ends at the
-    first time its coverage is not proven; an ambiguous ready wait draws no state."""
+    """The state slices of the fibers, not clipped to the time window: running for each run the untimed
+    selection keeps; after its switch-out, suspended up to a proven enqueue, or not running when the next
+    state is not proven; ready for each ready wait the untimed selection keeps, and for an enqueue no run
+    followed, up to the end of the coverage. A state ends at the first time its coverage is not proven; an
+    ambiguous wait draws no state, and a PROXY enqueue is only an instant."""
     from ci.commands.trace_facts import is_supported
 
     coverage = facts.coverage
     untimed = selection.get_untimed()
-    fibers = {run.fiber for run in facts.runs if untimed.keep_run(run)}
-    fibers |= {
-        enqueue.get("fiber")
-        for enqueue in facts.open_enqueues
-        if untimed.keep_record(enqueue)
-    }
-    observation_end = dump.records[-1].cycles if dump.records else 0
 
     def get_end_ns(requirement: str, start: Record, end_cycles: int) -> int:
         end_cycles = max(end_cycles, start.cycles)
         gap = coverage.get_gap_start(requirement, start.cycles, end_cycles)
         return dump.to_ns(gap if gap is not None else end_cycles)
 
-    states: dict[int, list[_Slice]] = {fiber: [] for fiber in fibers}
+    states: dict[int, list[_Slice]] = {}
     runs_of_fiber: dict[int, list["Run"]] = {}
     for run in facts.runs:
-        if run.fiber in fibers:
-            runs_of_fiber.setdefault(run.fiber, []).append(run)
-    waits_by_switch_out = {
-        wait.switch_out.eid: wait
+        runs_of_fiber.setdefault(run.fiber, []).append(run)
+    enqueue_after: dict[int, Record] = {
+        wait.switch_out.eid: wait.enqueue
         for wait in facts.ready_waits
         if wait.switch_out is not None and is_supported(wait.quality)
     }
+    for open_enqueue in facts.open_enqueues:
+        if open_enqueue.switch_out is not None and open_enqueue.quality != "ambiguous":
+            enqueue_after[open_enqueue.switch_out.eid] = open_enqueue.enqueue
     for fiber, runs in runs_of_fiber.items():
         for index, run in enumerate(runs):
+            if not untimed.keep_run(run):
+                continue
             label = dump.epochs[run.epoch.epoch_id].get_label()
             end = run.end if run.end is not None else run.last
-            states[fiber].append(
+            states.setdefault(fiber, []).append(
                 _Slice(
                     run.record.ns,
                     end.ns,
@@ -1150,18 +1159,14 @@ def _get_fiber_states(
             )
             if run.end is None or run.end.event.role != "FiberSwitchOut":
                 continue
-            wait = waits_by_switch_out.get(run.end.eid)
-            if wait is not None:
+            enqueue = enqueue_after.get(run.end.eid)
+            if enqueue is not None:
                 states[fiber].append(
-                    _Slice(
-                        run.end.ns, wait.enqueue.ns, "suspended", _annotations(run.end)
-                    )
+                    _Slice(run.end.ns, enqueue.ns, "suspended", _annotations(run.end))
                 )
                 continue
             following = (
-                runs[index + 1].record.cycles
-                if index + 1 < len(runs)
-                else observation_end
+                runs[index + 1].record.cycles if index + 1 < len(runs) else coverage.end
             )
             states[fiber].append(
                 _Slice(
@@ -1172,25 +1177,26 @@ def _get_fiber_states(
                 )
             )
     for wait in facts.ready_waits:
-        if wait.run.fiber not in fibers or wait.quality == "ambiguous":
+        if wait.quality == "ambiguous" or not untimed.keep_wait(wait):
             continue
         end_ns = wait.run.record.ns
         if wait.quality == "cut":
             end_ns = get_end_ns("wait", wait.enqueue, wait.run.record.cycles)
-        states[wait.run.fiber].append(
+        states.setdefault(wait.run.fiber, []).append(
             _Slice(wait.enqueue.ns, end_ns, "ready", _annotations(wait.enqueue))
         )
-    for enqueue in facts.open_enqueues:
-        fiber = enqueue.get("fiber")
-        if fiber in fibers:
-            states[fiber].append(
-                _Slice(
-                    enqueue.ns,
-                    get_end_ns("wait", enqueue, observation_end),
-                    "ready",
-                    _annotations(enqueue),
-                )
+    for open_enqueue in facts.open_enqueues:
+        enqueue = open_enqueue.enqueue
+        if open_enqueue.quality == "ambiguous" or not untimed.keep_record(enqueue):
+            continue
+        states.setdefault(enqueue.get("fiber"), []).append(
+            _Slice(
+                enqueue.ns,
+                get_end_ns("wait", enqueue, coverage.end),
+                "ready",
+                _annotations(enqueue) + [("quality", open_enqueue.quality)],
             )
+        )
     return states
 
 
@@ -1259,53 +1265,90 @@ class _PerfettoExport:
     def get_thread_slices(self) -> dict[int, list[_Slice]]:
         """The run and park slices of each thread track."""
         slices: dict[int, list[_Slice]] = {}
+        facts: list[tuple[Record, Record | None, Record, _Slice]] = []
         for run in self.runs:
-            end = run.end if run.end is not None else run.last
-            slices.setdefault(THREAD_TRACKS + run.record.epoch, []).append(
-                _Slice(
-                    run.record.ns,
-                    end.ns,
-                    f"fiber {format_fiber(run.fiber)}",
-                    _annotations(run.record) + [("quality", run.quality)],
-                    _annotations(run.end) if run.end is not None else None,
-                    self.run_flow.get(run.record.eid),
+            facts.append(
+                (
+                    run.record,
+                    run.end,
+                    run.last,
+                    _Slice(
+                        0,
+                        0,
+                        f"fiber {format_fiber(run.fiber)}",
+                        _annotations(run.record) + [("quality", run.quality)],
+                        _annotations(run.end) if run.end is not None else None,
+                        self.run_flow.get(run.record.eid),
+                    ),
                 )
             )
         for park in self.parks:
-            end = park.end if park.end is not None else park.last
-            slices.setdefault(THREAD_TRACKS + park.record.epoch, []).append(
-                _Slice(
-                    park.record.ns,
-                    end.ns,
-                    "park",
-                    _annotations(park.record) + [("quality", park.quality)],
-                    _annotations(park.end) if park.end is not None else None,
+            facts.append(
+                (
+                    park.record,
+                    park.end,
+                    park.last,
+                    _Slice(
+                        0,
+                        0,
+                        "park",
+                        _annotations(park.record) + [("quality", park.quality)],
+                        _annotations(park.end) if park.end is not None else None,
+                    ),
                 )
             )
+        for begin, end, last, item in facts:
+            item.start_ns = begin.ns
+            item.start_order = begin.slot * 2
+            if end is not None:
+                item.end_ns = end.ns
+                item.end_order = end.slot * 2
+            else:
+                item.end_ns = last.ns
+                item.end_order = last.slot * 2 + 1
+            slices.setdefault(THREAD_TRACKS + begin.epoch, []).append(item)
         return slices
 
-    def write_slices(self, track: int, slices: list[_Slice]) -> None:
-        """The slices of one track in time order, clipped to the window and to the end of the previous one;
-        a clipped start loses its flow and a clipped end its end arguments."""
+    def get_slice_events(self, track: int, slices: list[_Slice]) -> list[_TrackEvent]:
+        """The begin and end events of the slices of one track, clipped to the window and to the end of the
+        previous slice; a clipped start loses its flow and a clipped end its end arguments.
+        """
         begin_ns, end_ns = self.window
+        events: list[_TrackEvent] = []
         last_end = begin_ns
-        for item in sorted(slices, key=lambda item: item.start_ns):
-            start = max(item.start_ns, last_end)
-            end = min(item.end_ns, end_ns)
-            if end < start:
+        last_order = -1
+        for item in sorted(slices, key=lambda item: (item.start_ns, item.start_order)):
+            start, start_order = item.start_ns, item.start_order
+            if (start, start_order) < (last_end, last_order):
+                start, start_order = last_end, last_order
+            end, end_order = item.end_ns, item.end_order
+            if end > end_ns:
+                end, end_order = end_ns, NEVER_ORDER
+            if (end, end_order) < (start, start_order):
                 continue
             flows = [item.flow] if item.flow and start == item.start_ns else []
-            self.writer.event(
-                start,
-                track,
-                SLICE_BEGIN,
-                item.name,
-                item.annotations,
-                terminating_flows=flows,
+            events.append(
+                (
+                    start,
+                    start_order,
+                    len(events),
+                    track,
+                    SLICE_BEGIN,
+                    item.name,
+                    item.annotations,
+                    flows,
+                )
             )
             end_annotations = item.end_annotations if end == item.end_ns else None
-            self.writer.event(end, track, SLICE_END, annotations=end_annotations)
-            last_end = end
+            events.append(
+                (end, end_order, len(events), track, SLICE_END, "", end_annotations, [])
+            )
+            last_end, last_order = end, end_order
+        return events
+
+    def write_event(self, event: _TrackEvent) -> None:
+        ns, _, _, track, kind, name, annotations, flows = event
+        self.writer.event(ns, track, kind, name, annotations, terminating_flows=flows)
 
     def write(self) -> int:
         writer = self.writer
@@ -1328,28 +1371,53 @@ class _PerfettoExport:
                     f"{epoch.get_label()} (ring {epoch.ring})",
                     ROOT_TRACK,
                 )
+        # Thread tracks: the slice events merged with the instants by timestamp, then slot.
+        slice_events: list[_TrackEvent] = []
+        for track, slices in self.get_thread_slices().items():
+            slice_events += self.get_slice_events(track, slices)
+        slice_events.sort(key=lambda event: (event[0], event[1], event[2]))
+        next_slice = 0
         written = 0
         for record in self.dump.records:
-            if self.kept[record.eid]:
-                self.write_record(record)
-                written += 1
-        for track, slices in self.get_thread_slices().items():
-            self.write_slices(track, slices)
-        states = _get_fiber_states(self.dump, self.facts, self.selection)
-        for fiber, fiber_states in states.items():
-            if fiber_states:
-                self.write_slices(self.get_fiber_track(fiber), fiber_states)
+            if not self.kept[record.eid]:
+                continue
+            key = (record.ns, record.slot * 2)
+            while (
+                next_slice < len(slice_events) and slice_events[next_slice][:2] <= key
+            ):
+                self.write_event(slice_events[next_slice])
+                next_slice += 1
+            self.write_record(record)
+            written += 1
+        for event in slice_events[next_slice:]:
+            self.write_event(event)
+        # Fiber tracks, one after the other, each in time order; a stop is an instant.
+        stops: dict[int, list[Record]] = {}
         for run in self.runs:
             end = run.end
-            if end is None or end.event.role != "FiberStop" or not self.kept[end.eid]:
-                continue
-            writer.event(
-                end.ns,
-                self.get_fiber_track(run.fiber),
-                INSTANT,
-                "stop",
-                _annotations(end),
-            )
+            if end is not None and end.event.role == "FiberStop" and self.kept[end.eid]:
+                stops.setdefault(run.fiber, []).append(end)
+        states = _get_fiber_states(self.dump, self.facts, self.selection)
+        for fiber in sorted(set(states) | set(stops)):
+            track = self.get_fiber_track(fiber)
+            events = self.get_slice_events(track, states.get(fiber, []))
+            for stop in stops.get(fiber, []):
+                events.append(
+                    (
+                        stop.ns,
+                        NEVER_ORDER,
+                        len(events),
+                        track,
+                        INSTANT,
+                        "stop",
+                        _annotations(stop),
+                        [],
+                    )
+                )
+            for event in sorted(
+                events, key=lambda event: (event[0], event[1], event[2])
+            ):
+                self.write_event(event)
         return written
 
     def write_record(self, record: Record) -> None:

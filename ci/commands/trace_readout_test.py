@@ -606,8 +606,8 @@ def check_synthetic_facts(dump: Dump, facts: Facts) -> None:
         "a run across a FIBER-off period is cut",
     )
     check(
-        run_r.quality == "right_open" and run_r.last.slot == 12,
-        "a run the ring ends inside is right_open",
+        run_r.quality == "cut" and run_r.last.slot == 12,
+        "a run the ring ends inside is cut when records follow the snapshot",
     )
     check(
         run_q.source == "external" and run_q.quality == "ok",
@@ -684,7 +684,7 @@ def check_synthetic_facts(dump: Dump, facts: Facts) -> None:
         (park.record.slot, park.quality, park.end is not None) for park in facts.parks
     ]
     check(
-        parks == [(12, "ok", True), (14, "right_open", False)],
+        parks == [(12, "ok", True), (14, "cut", False)],
         f"parks, the last one open ({parks})",
     )
 
@@ -695,18 +695,18 @@ def check_synthetic_facts(dump: Dump, facts: Facts) -> None:
     check(
         ios
         == [
-            (2, 1, "ambiguous", find(dump, 2, 6)),
+            (2, 1, "ok", find(dump, 2, 6)),
             (0, 3, "ok", find(dump, 1, 6)),
             (0, 10, "ambiguous", None),
             (0, 11, "ok", find(dump, 1, 14)),
-            (1, 15, "right_open", None),
+            (1, 15, "cut", None),
         ],
         "IO pairs by (future, processor); a reused key closes the older enqueue as ambiguous",
     )
     check(facts.io_ops[1].actor is run_a, "an IO names the run that issued it")
     check(
-        facts.io_ops[0].quality == "ambiguous",
-        "an IO pair that starts before a ring's retained records is ambiguous",
+        facts.io_ops[0].quality == "ok" and facts.complete_from == 1006,
+        "a wrapped ring without IO records leaves an early IO pair ok, and bounds the fiber pairs",
     )
     check(
         run_n.quality == "cut" and run_n.end is None,
@@ -808,10 +808,30 @@ def check_synthetic_readers(dump: Dump, facts: Facts, workdir: str) -> None:
         "every Perfetto packet uses CLOCK_MONOTONIC",
     )
     with open(perfetto_path, "rb") as stream:
-        check(
-            b"outcome" in stream.read(),
-            "the end of a park slice carries the Unpark outcome",
-        )
+        perfetto_data = stream.read()
+    check(
+        b"outcome" in perfetto_data,
+        "the end of a park slice carries the Unpark outcome",
+    )
+    last_ns: dict[str, int] = {}
+    backward = 0
+    for track, ns, _, _ in read_slices(perfetto_data):
+        backward += ns < last_ns.get(track, ns)
+        last_ns[track] = ns
+    check(backward == 0, "every Perfetto track's packets are in time order")
+    cpu0_states = _get_fiber_states(dump, facts, Selection(dump, TraceParams(cpu=0)))
+    check(
+        all(item.name != "running cpu1" for item in cpu0_states.get(E, [])),
+        "--cpu draws the states of the runs on that CPU only",
+    )
+    enqueue_states = _get_fiber_states(
+        dump, facts, Selection(dump, TraceParams(event="FiberEnqueue"))
+    )
+    names = {item.name for items in enqueue_states.values() for item in items}
+    check(
+        "ready" in names and not any(name.startswith("running") for name in names),
+        f"--event FiberEnqueue draws ready states and no running states ({sorted(names)})",
+    )
 
     index_path = os.path.join(workdir, "synthetic.sqlite")
     build_index(dump, index_path)
@@ -824,7 +844,7 @@ def check_synthetic_readers(dump: Dump, facts: Facts, workdir: str) -> None:
         db.execute(
             "SELECT quality, end_ns, outcome FROM park_interval ORDER BY park_eid DESC LIMIT 1"
         ).fetchone()
-        == ("right_open", None, None),
+        == ("cut", None, None),
         "the index keeps an open park with a NULL end and outcome",
     )
     check(
@@ -1019,8 +1039,11 @@ def check_perfetto_window(dump: Dump, facts: Facts, workdir: str) -> None:
 
 
 # Fibers of the attribution dump.
-F1, Q1, J, W1, K1, T1, O1 = (make_fiber(3, counter) for counter in range(1, 8))
-FUTURE8, FUTURE9 = 0x7800, 0x7900
+F1, Q1, J, W1, K1, T1, O1, Q2, X1, P2, T2 = (
+    make_fiber(3, counter) for counter in range(1, 12)
+)
+PROXY_KIND = 4
+FUTURE7, FUTURE8, FUTURE9 = 0x7700, 0x7800, 0x7900
 RUN_ID = EVENTS[("Scheduler", "FiberRun")][0]
 
 
@@ -1042,6 +1065,7 @@ def build_attribution_rings() -> (
     ring1 = [
         encode(1000, 1, "ThreadAttach", [11, 1, SCHEDULER], "Trace"),
         encode(1400, 1, "FiberEnqueue", [Q1, 0, 0, 0]),
+        encode(1600, 1, "FiberEnqueue", [Q2, 0, 0, 0]),
         encode(1650, 1, "FiberRun", [J, 1]),
         encode(1700, 1, "FiberSwitchOut", [J, CALLBACK]),
         encode(1715, 1, "FiberSuspendCancel", [J]),
@@ -1058,6 +1082,11 @@ def build_attribution_rings() -> (
         encode(2221, 1, "FiberEnqueue", [K1, 1, 1, 0]),
         encode(2230, 1, "FiberRun", [K1, 1]),
         encode(2240, 1, "FiberSwitchOut", [K1, CALLBACK]),
+        encode(2250, 1, "FiberRun", [Q2, 1]),
+        encode(2255, 1, "FiberSwitchOut", [Q2, CALLBACK]),
+        encode(2300, 1, "FiberRun", [X1, 1]),
+        encode(2310, 1, "FiberSwitchOut", [X1, CALLBACK]),
+        encode(2350, 1, "FiberEnqueue", [X1, 1, 1, 0]),
     ]
     ring2 = [
         encode(1000, 2, "ThreadAttach", [12, 2, SCHEDULER], "Trace"),
@@ -1069,19 +1098,29 @@ def build_attribution_rings() -> (
         encode(3200, 2, "WindowVerdict", [0, 4, 1, 0, 0, 3, 0, 1, 5]),
         encode(3200, 2, "Grow", [4, 2, 0]),
         encode(3200, 2, "Grow", [4, 2, 0]),
+        encode(3300, 2, "FiberRun", [T2, 2]),
+        encode(3310, 2, "FiberSwitchOut", [T2, CALLBACK]),
     ]
     ring3 = [
         encode(1000, 3, "ThreadAttach", [13, INVALID_PROCESSOR, EXTERNAL], "Trace"),
         encode(3000, 3, "FiberEnqueue", [T1, INVALID_PROCESSOR, 2, 1]),
         encode(3020, 3, "IoEnqueue", [FUTURE9, 2, 1, 3]),
+        encode(3300, 3, "IoComplete", [FUTURE7, 3, 0]),
+        encode(3300, 3, "FiberEnqueue", [T2, INVALID_PROCESSOR, 2, 1]),
         encode(3700, 3, "IoEnqueue", [FUTURE8, 3, 1, 4]),
         encode(3800, 3, "IoComplete", [FUTURE8, 3, 0]),
         encode(4500, 3, "FiberEnqueue", [O1, INVALID_PROCESSOR, 2, 1]),
+        encode(
+            4600,
+            3,
+            "FiberEnqueue",
+            [P2, INVALID_PROCESSOR, INVALID_PROCESSOR, PROXY_KIND],
+        ),
     ]
     # Wrapped: the first retained record is stamped 3500, a later one steps back by 400.
     ring4 = [
         encode(3500, 4, "IoComplete", [1, F1], "App"),
-        encode(4000, 4, "IoComplete", [2, F1], "App"),
+        encode(4000, 4, "IoComplete", [FUTURE7, 4, 0]),
         encode(3600, 4, "IoComplete", [3, F1], "App"),
         encode(4100, 4, "IoComplete", [4, F1], "App"),
     ]
@@ -1115,16 +1154,16 @@ def check_attribution(workdir: str) -> None:
     }
     runs = {(run.record.buffer, run.record.slot): run for run in facts.runs}
     check(
-        waits[(1, 7)].holder is None and waits[(1, 7)].holder_quality == "unknown",
+        waits[(1, 8)].holder is None and waits[(1, 8)].holder_quality == "unknown",
         "an enqueue while the target CPU runs a run it did not record has an unknown holder",
     )
-    wait_j = waits[(1, 10)]
+    wait_j = waits[(1, 11)]
     check(
         wait_j.wake is None and wait_j.waker is None and wait_j.waker_quality == "ok",
         "a cancel expires at the run of its fiber: a later ordinary enqueue does not inherit its wake",
     )
     check(
-        waits[(1, 16)].waker_quality == "unknown",
+        waits[(1, 17)].waker_quality == "unknown",
         "a cancelled suspension without its wake has an unknown waker",
     )
     check(
@@ -1137,18 +1176,43 @@ def check_attribution(workdir: str) -> None:
         "an equal-TSC IO completion on a lower ring pairs as ambiguous",
     )
     check(
-        facts.complete_from == 3900 and io[(3, 3)].quality == "ambiguous",
-        f"a backdated first record widens the lost-history bound ({facts.complete_from})",
+        facts.io_complete_from == 3900
+        and facts.complete_from == 0
+        and io[(3, 5)].quality == "ambiguous",
+        f"a backdated first record widens the lost-history bound of its ring's kind ({facts.io_complete_from})",
     )
     states = _get_fiber_states(dump, facts, Selection(dump, TraceParams()))
     ready = [
         (item.start_ns, item.end_ns) for item in states[O1] if item.name == "ready"
     ]
     check(
-        ready == [(4500, 4500)],
-        f"a fiber still queued at the end of the dump has a ready state ({ready})",
+        ready == [(4500, 5000)],
+        f"a fiber still queued at the end of the dump is ready up to the snapshot ({ready})",
     )
     check(runs[(0, 4)].source == "local", "the run after the unseen one is local")
+    check(
+        waits[(1, 19)].holder is None and waits[(1, 19)].holder_quality == "ambiguous",
+        "an enqueue at the TSC where the target ring's run became known again has an ambiguous holder",
+    )
+    check(
+        waits[(2, 11)].quality == "ambiguous",
+        "a three-record tie: an enqueue behind another record of its ring still pairs with the run",
+    )
+    x1_states = [(item.name, item.start_ns, item.end_ns) for item in states[X1]]
+    check(
+        x1_states
+        == [
+            ("running cpu1", 2300, 2310),
+            ("suspended", 2310, 2350),
+            ("ready", 2350, 5000),
+        ],
+        f"a fiber queued again after its switch-out is suspended up to the enqueue, then ready ({x1_states})",
+    )
+    check(
+        P2 not in states
+        and P2 not in {item.enqueue.get("fiber") for item in facts.open_enqueues},
+        "a PROXY enqueue is an instant: no ready state and no open enqueue",
+    )
     index_path = os.path.join(workdir, "attribution.sqlite")
     build_index(dump, index_path)
     db = sqlite3.connect(index_path)
@@ -1237,6 +1301,23 @@ def check_robust_decoding(workdir: str) -> None:
             and "ok" not in {run.quality for run in variant.runs},
             f"a dump with {name} has unknown event coverage, and its facts are not ok",
         )
+    old_index = os.path.join(workdir, "old.sqlite")
+    build_index(dump, old_index)
+    old_db = sqlite3.connect(old_index)
+    pairs = old_db.execute(
+        "SELECT DISTINCT waker_quality FROM ready_wait WHERE waker_fiber_id IS NOT NULL"
+    ).fetchall()
+    check(
+        pairs == [("unproven",)],
+        f"in a dump without a history, attributed wakers are unproven, not ok ({pairs})",
+    )
+    states = old_db.execute(
+        "SELECT DISTINCT disabled FROM event_type WHERE provider = 'Scheduler'"
+    ).fetchall()
+    check(
+        states == [(None,)],
+        "a dump that may not list every disabled event stores NULL switch states",
+    )
     anchored_path = os.path.join(workdir, "anchored.trace")
     write_dump(anchored_path, rings, [], dump_anchor_ns=6000)
     anchored = read_dump(anchored_path)

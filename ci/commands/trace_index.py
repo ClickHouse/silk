@@ -85,7 +85,10 @@ DOCS: dict[str, tuple[str, dict[str, str]]] = {
     ),
     "event_type": (
         "one row per declared event, from the dump's schema; view names the typed view of the event",
-        {},
+        {
+            "disabled": "1 when the event's switch was off at the dump; 0 when on; NULL when the dump's list of "
+            "disabled events may be incomplete (no snapshot line, or disabled-overflow)",
+        },
     ),
     "fiber": (
         "one row per fiber seen in any event",
@@ -157,14 +160,15 @@ DOCS: dict[str, tuple[str, dict[str, str]]] = {
             "fiber's own scheduler), else enqueue_actor_run_id; NULL when no fiber ran, e.g. a completion "
             "drain, a sleep expiry or an external thread",
             "waker_fiber_id": "fiber of waker_run_id",
-            "waker_quality": "ok, or unknown when the run that wrote the enqueue or the wake is not known (a run "
+            "waker_quality": "ok; unproven in a dump whose coverage is not known; or unknown when the run that wrote the enqueue or the wake is not known (a run "
             "was cut before it) or the wake events were not recorded during the suspension: then a NULL waker "
             "does not mean no fiber",
             "wake_eid": "the FiberWakeWhileSuspending record; NULL for a direct enqueue",
             "holder_run_id": "the run executing on target_cpu when the fiber was queued there: what it waited "
             "behind; NULL when the CPU was idle or parked, or its ring does not show the time",
             "holder_fiber_id": "fiber of holder_run_id",
-            "holder_quality": "ok (holder_run_id is the run on target_cpu, or NULL for an idle CPU); unknown "
+            "holder_quality": "ok (holder_run_id is the run on target_cpu, or NULL for an idle CPU); unproven in "
+            "a dump whose coverage is not known; unknown "
             "when the target ring or the FIBER coverage does not show the enqueue time; ambiguous when a run "
             "starts or ends at the same TSC value or two runs overlap",
             "enqueue_ns": "FiberEnqueue time",
@@ -263,8 +267,10 @@ DOCS: dict[str, tuple[str, dict[str, str]]] = {
 
 # The fact qualities the stored queries count: ok, and unproven in a dump whose coverage is not known.
 SUPPORTED = "IN ('ok', 'unproven')"
-# The label of a ready wait's waker: no fiber only when the absence is proven.
-WAKER_LABEL = "coalesce(wf.label, CASE WHEN w.waker_quality = 'ok' THEN 'no fiber' ELSE 'unknown' END)"
+# The labels of a ready wait's waker and holder: the quality first, so a candidate whose attribution is not
+# supported reads unknown; no fiber and idle only when the absence is supported.
+WAKER_LABEL = f"CASE WHEN w.waker_quality {SUPPORTED} THEN coalesce(wf.label, 'no fiber') ELSE 'unknown' END"
+HOLDER_LABEL = f"CASE WHEN w.holder_quality {SUPPORTED} THEN coalesce(hf.label, 'idle') ELSE w.holder_quality END"
 
 # Stored queries: name, the question it answers, the SQL. A :fiber parameter takes --fiber.
 RECIPES: list[tuple[str, str, str]] = [
@@ -312,7 +318,7 @@ WHERE f.label = :fiber ORDER BY r.run_id LIMIT 50""",
         "long-waits",
         "The longest ready-to-run waits: what the fiber waited behind on its target CPU, and how the wait ended.",
         f"""SELECT w.wait_ns, f.label AS fiber, f.name, w.enqueue_kind, w.target_cpu,
-       {WAKER_LABEL} AS waker, w.waker_quality, hf.label AS holder, hf.name AS holder_name,
+       {WAKER_LABEL} AS waker, w.waker_quality, {HOLDER_LABEL} AS holder, hf.name AS holder_name,
        w.holder_quality, h.end_ns - h.start_ns AS holder_run_ns, r.source AS ended_by, r.exec_cpu AS ran_on,
        r.victim_cpu, w.quality
 FROM ready_wait w JOIN fiber_run r USING(run_id) JOIN fiber f ON f.fiber_id = w.fiber_id
@@ -322,12 +328,14 @@ WHERE w.quality {SUPPORTED} ORDER BY w.wait_ns DESC LIMIT 30""",
     ),
     (
         "wake-pairs",
-        "Which fiber wakes which, and on which CPU (top pairs of proven wakers)?",
-        f"""SELECT wf.label AS waker, f.label AS wakee, r.exec_cpu, count(*) AS wakes, round(avg(w.wait_ns)) AS avg_wait_ns
+        "Which fiber wakes which, and on which CPU (top pairs; waker_quality unproven in a dump whose coverage "
+        "is not known)?",
+        f"""SELECT wf.label AS waker, f.label AS wakee, r.exec_cpu, w.waker_quality, count(*) AS wakes,
+       round(avg(w.wait_ns)) AS avg_wait_ns
 FROM ready_wait w JOIN fiber_run r USING(run_id) JOIN fiber f ON f.fiber_id = w.fiber_id
 JOIN fiber wf ON wf.fiber_id = w.waker_fiber_id
-WHERE w.quality {SUPPORTED} AND w.waker_quality = 'ok'
-GROUP BY w.waker_fiber_id, w.fiber_id, r.exec_cpu ORDER BY wakes DESC LIMIT 20""",
+WHERE w.quality {SUPPORTED} AND w.waker_quality {SUPPORTED}
+GROUP BY w.waker_fiber_id, w.fiber_id, r.exec_cpu, w.waker_quality ORDER BY wakes DESC LIMIT 20""",
     ),
     (
         "width-changes",
@@ -622,6 +630,17 @@ def _write_rings(db: sqlite3.Connection, dump: Dump) -> None:
     )
 
 
+def _get_disabled(dump: Dump, event_id: int) -> int | None:
+    """1 when the dump lists the event as disabled; 0 when it lists every disabled event (a snapshot dump
+    without disabled-overflow) and not this one; NULL when the dump's list may be incomplete.
+    """
+    if event_id in dump.disabled_events:
+        return 1
+    if dump.snapshot_cycles and not dump.disabled_overflow:
+        return 0
+    return None
+
+
 def _write_schema(
     db: sqlite3.Connection, dump: Dump, view_names: dict[int, str]
 ) -> None:
@@ -635,7 +654,7 @@ def _write_schema(
                 event.group,
                 event.slots,
                 view_names[event.id],
-                int(event.id in dump.disabled_events),
+                _get_disabled(dump, event.id),
             ),
         )
         for pos, arg in enumerate(event.args):

@@ -1746,7 +1746,7 @@ def _trace_is_anchor(address):
         text = gdb.execute("info symbol %d" % address, to_string=True)
     except gdb.error:
         return True
-    return "No symbol" in text or "dump(int" in text
+    return "No symbol" in text or "dump(int" in text or _TRACE_ANCHOR_MANGLED in text
 
 
 def _trace_anchor_address():
@@ -1775,18 +1775,50 @@ def _trace_anchor_address():
     return 0
 
 
-def _trace_get_newest_cycles(rings):
-    """Return the largest TSC of any committed record header of any ring. A continuation slot carries no
-    TSC; a record may carry an earlier TSC than the one before it, so every header counts, not the last."""
+# Slots read from the inferior at a time.
+_TRACE_CHUNK_SLOTS = 4096
+
+
+def _trace_read_ring(ring, keep, scan):
+    """Read the slots [write index - capacity, write index) of a ring once, in chunks. Return their bytes
+    when keep, and, when scan, the largest TSC of a committed record header: a continuation slot carries no
+    TSC, and a record may carry an earlier TSC than the one before it, so every header counts."""
+    mask, write_index = ring["mask"], ring["write_index"]
+    capacity = mask + 1
+    index = write_index - min(write_index, capacity) if keep else ring["valid_first"]
+    chunks = []
     newest = 0
-    for ring in rings:
-        first, end = ring["valid_first"], ring["write_index"]
-        if first == end:
-            continue
-        for cycles, word1, _, _ in _trace_read_slots(ring["words"], ring["mask"], first, end):
-            if word1 & 0xFFFF != _TRACE_CONTINUATION:
-                newest = max(newest, cycles)
-    return newest
+    while index < write_index:
+        position = index & mask
+        count = min(write_index - index, capacity - position, _TRACE_CHUNK_SLOTS)
+        data = _read(ring["words"] + position * _TRACE_SLOT, count * _TRACE_SLOT)
+        if keep:
+            chunks.append(data)
+        skip = max(0, ring["valid_first"] - index)
+        if scan and skip < count:
+            words = memoryview(data).cast("Q")
+            headers = zip(words[skip * 4 :: 4], words[skip * 4 + 1 :: 4])
+            newest = max(
+                [newest] + [cycles for cycles, word1 in headers if word1 & 0xFFFF != _TRACE_CONTINUATION]
+            )
+        index += count
+    return b"".join(chunks), newest
+
+
+def _trace_get_newest_cycles(rings):
+    """Return the largest TSC of any committed record header of any ring."""
+    return max([0] + [_trace_read_ring(ring, False, True)[1] for ring in rings])
+
+
+def _trace_get_history(state):
+    """Return the retained history entries, oldest first, the history array and the change count gdb.Value;
+    empty when the binary keeps no history."""
+    history = _trace_field(state, "maskHistory")
+    count = _trace_field(state, "maskChangeCount")
+    if history is None or count is None:
+        return [], history, count
+    size = history.type.range()[1] + 1
+    return [history[i % size] for i in range(max(0, int(count) - size), int(count))], history, count
 
 
 def _trace_has_switch_history(state):
@@ -1795,23 +1827,20 @@ def _trace_has_switch_history(state):
     return history is not None and _trace_field(history[0], "eventId") is not None
 
 
-def _trace_history_lines(state, rings):
+def _trace_history_lines(state, newest):
     """Return the mask, switch, snapshot and capture schema lines from the tracer state, oldest change first.
     A history that lost older entries and starts with a switch gets the group mask of that entry first. The
     snapshot is the newest TSC of a record or a history entry: with every thread stopped, nothing comes after
     it. A
     binary without event switch history gets no switch and no snapshot line, so the readout treats its event
     coverage as unknown."""
-    history = _trace_field(state, "maskHistory")
-    count = _trace_field(state, "maskChangeCount")
+    entries, history, count = _trace_get_history(state)
     switches = _trace_has_switch_history(state)
     lines = []
-    newest = _trace_get_newest_cycles(rings)
     if history is not None and count is not None:
         size = history.type.range()[1] + 1
         count = int(count)
-        for i in range(max(0, count - size), count):
-            change = history[i % size]
+        for i, change in zip(range(max(0, count - size), count), entries):
             newest = max(newest, int(change["cycles"]))
             kind = int(change["kind"]) if switches else 0
             if kind == 0:
@@ -1838,22 +1867,28 @@ def _trace_check_stopped(command):
 
 
 def _trace_record_mask(state, mask):
-    """Append a group mask change to the tracer's history, stamped one past the newest record: every thread
-    is stopped, so every later record is stamped after it. A binary without a history records nothing."""
-    history = _trace_field(state, "maskHistory")
-    count = _trace_field(state, "maskChangeCount")
-    if history is None or count is None:
+    """Append a group mask change to the tracer's history, stamped one past both the newest record and the
+    newest history entry: every thread is stopped, so every later record is stamped after it. Every field is
+    encoded before the first write to the inferior. A binary without a history records nothing."""
+    entries, history, count = _trace_get_history(state)
+    if history is None:
         return False
-    inferior = gdb.selected_inferior()
+    lock = _trace_field(state, "providerLock")
+    flag = _trace_field(lock, "flag") if lock is not None else None
+    if flag is not None and int(_atomic_load(flag)):
+        raise RuntimeError("a thread holds the tracer's providerLock inside a configuration change; resume it first")
     size = history.type.range()[1] + 1
     change = history[int(count) % size]
-    cycles = _trace_get_newest_cycles(list(_trace_buffers(state))) + 1
-    fields = [("cycles", cycles), ("groupMask", mask), ("eventId", 0), ("kind", 0)]
-    for name, value in fields:
+    newest = max([_trace_get_newest_cycles(list(_trace_buffers(state)))] + [int(entry["cycles"]) for entry in entries])
+    writes = []
+    for name, value in (("cycles", newest + 1), ("groupMask", mask), ("eventId", 0), ("kind", 0)):
         field = _trace_field(change, name)
         if field is not None:
-            inferior.write_memory(int(field.address), int(value).to_bytes(field.type.sizeof, "little"))
-    inferior.write_memory(int(count.address), (int(count) + 1).to_bytes(count.type.sizeof, "little"))
+            writes.append((int(field.address), value.to_bytes(field.type.sizeof, "little")))
+    writes.append((int(count.address), (int(count) + 1).to_bytes(count.type.sizeof, "little")))
+    inferior = gdb.selected_inferior()
+    for address, data in writes:
+        inferior.write_memory(address, data)
     return True
 
 
@@ -1873,6 +1908,9 @@ def _save_trace(path):
     frequency = int(state["tscFrequency"])
     anchor = state["initializeAnchor"]
     rings = list(_trace_buffers(state))
+    # One read of each ring: its bytes, and the newest TSC for the snapshot line when one is written.
+    ring_data = [_trace_read_ring(ring, True, switches) for ring in rings]
+    newest = max([0] + [ring_newest for _, ring_newest in ring_data])
 
     with open(path, "wb") as out:
         out.write(b"SILKTRC\0")
@@ -1902,13 +1940,13 @@ def _save_trace(path):
                     if enum_names:
                         line += " " + ",".join(enum_names)
                     lines.append(line)
-                if switches and _trace_is_disabled(provider, i):
+                if _trace_is_disabled(provider, i):
                     lines.append("disabled %d" % int(event["id"]))
-        lines += _trace_history_lines(state, rings)
+        lines += _trace_history_lines(state, newest)
         lines.append("end")
         out.write(("\n".join(lines) + "\n").encode())
 
-        for ring in rings:
+        for ring, (data, _) in zip(rings, ring_data):
             mask, write_index = ring["mask"], ring["write_index"]
             capacity = mask + 1
             first = write_index - min(write_index, capacity)
@@ -1925,12 +1963,7 @@ def _save_trace(path):
                     0,
                 )
             )
-            index_at = first
-            while index_at < write_index:
-                position = index_at & mask
-                chunk = min(write_index - index_at, capacity - position)
-                out.write(_read(ring["words"] + position * _TRACE_SLOT, chunk * _TRACE_SLOT))
-                index_at += chunk
+            out.write(data)
             out.write(struct.pack("<Q", max(first, ring["valid_first"])))
     print("fiber-trace-save: wrote %s" % path)
 
@@ -1990,6 +2023,8 @@ class FiberTraceGroups(gdb.Command):
             mask_address = int(state["groupMask"].address)
             if arg.strip():
                 mask = int(arg.strip(), 0)
+                if not 0 <= mask < 1 << 64:
+                    raise ValueError("the mask %s is not a 64-bit unsigned value" % arg.strip())
                 _trace_check_stopped("fiber-trace-groups MASK")
                 if not _trace_record_mask(state, mask):
                     print("fiber-trace-groups: this binary keeps no group history; dumps cannot show the change")

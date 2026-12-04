@@ -587,9 +587,9 @@ TEST_F(TraceTestFixture, TurnsSingleEventsOff)
     std::vector<std::pair<unsigned, unsigned>> switches;
     for (size_t position = 0; (position = result.schema.find("\nswitch ", position)) != std::string::npos; ++position)
     {
-        unsigned long long cycles = 0;
-        unsigned eventId = 0;
-        unsigned enabled = 0;
+        unsigned long long cycles;
+        unsigned eventId;
+        unsigned enabled;
         int parsed = sscanf(result.schema.c_str() + position, "\nswitch %llu %u %u", &cycles, &eventId, &enabled);
         ASSERT_EQ(parsed, 3);
         switches.emplace_back(eventId, enabled);
@@ -665,11 +665,11 @@ TEST_F(TraceTestFixture, KeepsTheGroupMaskOfATruncatedHistory)
     ASSERT_LT(mask, firstSwitch);
     ASSERT_EQ(result.schema.find("\nmask ", mask + 1), std::string::npos);
 
-    unsigned long long maskCycles = 0;
-    unsigned long long groups = 0;
+    unsigned long long maskCycles;
+    unsigned long long groups;
     int parsed = sscanf(result.schema.c_str() + mask, "\nmask %llu %llu", &maskCycles, &groups);
     ASSERT_EQ(parsed, 2);
-    unsigned long long switchCycles = 0;
+    unsigned long long switchCycles;
     parsed = sscanf(result.schema.c_str() + firstSwitch, "\nswitch %llu", &switchCycles);
     ASSERT_EQ(parsed, 1);
     ASSERT_EQ(groups, TraceTest::Small::GROUP_MASK);

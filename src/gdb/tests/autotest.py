@@ -283,6 +283,19 @@ def _run_tests():
         "fiber-trace-groups: records the change in the tracer's history",
         dump=out,
     )
+    out = gdb.execute("fiber-trace-groups 0xffffffffffffffff", to_string=True)
+    second = history[(count_before + 1) % size]
+    _check(
+        int(second["cycles"]) > int(change["cycles"]),
+        f"fiber-trace-groups: a later change is stamped later ({int(second['cycles'])} > {int(change['cycles'])})",
+        dump=out,
+    )
+    out = gdb.execute("fiber-trace-groups -1", to_string=True)
+    _check(
+        "not a 64-bit unsigned value" in out and int(state["maskChangeCount"]) == count_before + 2,
+        "fiber-trace-groups: rejects an invalid mask before writing anything",
+        dump=out,
+    )
 
 
 # Fiber counts created by gdb-test.cpp.
