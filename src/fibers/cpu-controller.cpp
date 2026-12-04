@@ -89,6 +89,18 @@ void CpuController::initialize(uint64_t windowCycles_, uint64_t latencyTargetCyc
     growPaceCycles = latencyTargetCycles_ ? growPaceCycles_ : windowCycles_;
 }
 
+void CpuController::clearReadyWaits(CpuController::Window * state) noexcept
+{
+    if (!state->readyWaitCount)
+    {
+        return;
+    }
+
+    state->latencyIntervalStartCycles = 0;
+    state->readyWaitCount = 0;
+    state->lateWaitCount = 0;
+}
+
 CpuController::Decision CpuController::countReadyWait(
     CpuController::Window * state, uint64_t waitCycles, uint16_t width, uint16_t widthTotal, uint64_t nowCycles) noexcept
 {

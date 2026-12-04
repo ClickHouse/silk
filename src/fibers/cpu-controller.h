@@ -107,6 +107,9 @@ public:
     /** True when growth follows ready waits instead of backlog. */
     bool isLatencyPolicy() const noexcept { return latencyTargetCycles != 0; }
 
+    /** Drop the ready waits of the current latency interval. */
+    void clearReadyWaits(Window * state) noexcept;
+
     /** Account the ready wait of a dispatched fiber; a completed latency interval may ask to GROW. */
     Decision countReadyWait(Window * state, uint64_t waitCycles, uint16_t width, uint16_t widthTotal, uint64_t nowCycles) noexcept;
 

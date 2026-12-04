@@ -1966,9 +1966,7 @@ bool FiberScheduler::parkProcessor(ProcessorState * processor, uint64_t waitNs, 
         if (options.latencyTargetCycles)
         {
             processor->window.awakeSinceCycles = Tsc::getCycles();
-            processor->window.latencyIntervalStartCycles = 0;
-            processor->window.readyWaitCount = 0;
-            processor->window.lateWaitCount = 0;
+            scheduler->cpuController.clearReadyWaits(&processor->window);
         }
 
         // A park cut short by arriving work is a rewarded wait; an expiry is classified after the drain.
@@ -2118,10 +2116,12 @@ void FiberScheduler::countReadyWait(ProcessorState * processor, uint64_t waitCyc
     }
 
     // Only a prefix member below full width meters its waits - a stolen fiber is the
-    // thief's, which is a member.
+    // thief's, which is a member. Waits seen while the width cannot grow describe no
+    // decision, so they are dropped: a later shrink must not close an interval they filled.
     uint16_t prefixCount = scheduler->prefixCount.load(std::memory_order_relaxed);
     if (processor->prefixIndex >= prefixCount || prefixCount == scheduler->prefixTotal)
     {
+        scheduler->cpuController.clearReadyWaits(&processor->window);
         return;
     }
 
