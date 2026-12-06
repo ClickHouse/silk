@@ -856,11 +856,12 @@ constexpr TraceArgTable<Event, ArgCount>::TraceArgTable(const char * const * nam
 
 /**
  * Declare a trace provider in a namespace of its own: an event-id page, groups and events. Each event line is
- * x(Name, GROUP, (argument types), ("argument names")); an event without arguments takes (), ().
+ * EVENT(Name, group, (argument types), ("argument names")) and each group line GROUP(name, bit); an event without
+ * arguments takes (), ().
  *
- *   #define MY_GROUPS(x) x(REQUEST, 32)
- *   #define MY_EVENTS(x) \
- *       x(RequestStart, REQUEST, (uint64_t, uint32_t), ("request", "size"))
+ *   #define MY_GROUPS(GROUP) GROUP(REQUEST, 32)
+ *   #define MY_EVENTS(EVENT) \
+ *       EVENT(RequestStart, REQUEST, (uint64_t, uint32_t), ("request", "size"))
  *   SILK_TRACE_DECLARE_PROVIDER(MyApp, 0x1000, MY_GROUPS, MY_EVENTS)
  *
  *   SILK_TRACE(MyApp, RequestStart, requestId, size);

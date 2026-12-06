@@ -19,10 +19,10 @@
 SILK_TRACE_ENUM(RequestKind, READ, WRITE)
 
 // clang-format off
-#define APP_TRACE_GROUPS(x) x(REQUEST, 32)
-#define APP_TRACE_EVENTS(x) \
-    x(RequestStart, REQUEST, (uint64_t, RequestKind), ("request", "kind")) \
-    x(RequestDone,  REQUEST, (uint64_t, uint32_t, silk::FiberId), ("request", "bytes", "owner"))
+#define APP_TRACE_GROUPS(GROUP) GROUP(REQUEST, 32)
+#define APP_TRACE_EVENTS(EVENT) \
+    EVENT(RequestStart, REQUEST, (uint64_t, RequestKind), ("request", "kind")) \
+    EVENT(RequestDone,  REQUEST, (uint64_t, uint32_t, silk::FiberId), ("request", "bytes", "owner"))
 // clang-format on
 SILK_TRACE_DECLARE_PROVIDER(App, 0x1000, APP_TRACE_GROUPS, APP_TRACE_EVENTS)
 

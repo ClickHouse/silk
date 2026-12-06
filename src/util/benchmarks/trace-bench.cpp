@@ -12,12 +12,12 @@ namespace silk
 SILK_TRACE_ENUM(TraceBenchKind, FIRST, SECOND)
 
 // clang-format off
-#define TRACE_BENCH_GROUPS(x) \
-    x(BENCH, 50)
+#define TRACE_BENCH_GROUPS(GROUP) \
+    GROUP(BENCH, 50)
 
-#define TRACE_BENCH_EVENTS(x) \
-    x(Small, BENCH, (uint64_t, uint16_t, uint16_t, TraceBenchKind), ("fiber", "home", "target", "kind")) \
-    x(Wide,  BENCH, (uint16_t, uint16_t, uint64_t, uint64_t, uint64_t, uint32_t, uint32_t, TraceBenchKind), \
+#define TRACE_BENCH_EVENTS(EVENT) \
+    EVENT(Small, BENCH, (uint64_t, uint16_t, uint16_t, TraceBenchKind), ("fiber", "home", "target", "kind")) \
+    EVENT(Wide,  BENCH, (uint16_t, uint16_t, uint64_t, uint64_t, uint64_t, uint32_t, uint32_t, TraceBenchKind), \
                     ("index", "width", "first", "second", "third", "fourth", "fifth", "kind"))
 // clang-format on
 

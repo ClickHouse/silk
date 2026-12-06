@@ -28,11 +28,11 @@ namespace silk
 SILK_TRACE_ENUM(TraceThreadKindArg, NONE, SCHEDULER, WORKER, EXTERNAL)
 
 // clang-format off
-#define SILK_TRACE_TRACER_GROUPS(x) \
-    x(TRACE, 31)
+#define SILK_TRACE_TRACER_GROUPS(GROUP) \
+    GROUP(TRACE, 31)
 
-#define SILK_TRACE_TRACER_EVENTS(x) \
-    x(ThreadAttach, TRACE, (int32_t, TraceProcessor, TraceThreadKindArg), ("threadId", "processor", "kind"))
+#define SILK_TRACE_TRACER_EVENTS(EVENT) \
+    EVENT(ThreadAttach, TRACE, (int32_t, TraceProcessor, TraceThreadKindArg), ("threadId", "processor", "kind"))
 // clang-format on
 
 SILK_TRACE_DECLARE_PROVIDER(Trace, 0xF000, SILK_TRACE_TRACER_GROUPS, SILK_TRACE_TRACER_EVENTS)

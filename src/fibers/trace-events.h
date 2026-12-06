@@ -41,44 +41,44 @@ SILK_TRACE_ENUM(TraceGrowDoor, VOTE, BACKLOG, STANDBY)
 SILK_TRACE_ENUM(TraceGrowRefusal, PACE, RACE)
 
 // clang-format off
-#define SILK_TRACE_SCHEDULER_GROUPS(x) \
-    x(FIBER, 0) \
-    x(IO,    1) \
-    x(SYNC,  2) \
-    x(SCHED, 3) \
-    x(WIDTH, 4)
+#define SILK_TRACE_SCHEDULER_GROUPS(GROUP) \
+    GROUP(FIBER, 0) \
+    GROUP(IO,    1) \
+    GROUP(SYNC,  2) \
+    GROUP(SCHED, 3) \
+    GROUP(WIDTH, 4)
 
-#define SILK_TRACE_SCHEDULER_EVENTS(x) \
-    x(FiberCreate,          FIBER, (FiberId, const void *), ("fiber", "entry")) \
-    x(FiberName,            FIBER, (FiberId, TraceText, TraceText, TraceText, TraceText), \
+#define SILK_TRACE_SCHEDULER_EVENTS(EVENT) \
+    EVENT(FiberCreate,          FIBER, (FiberId, const void *), ("fiber", "entry")) \
+    EVENT(FiberName,            FIBER, (FiberId, TraceText, TraceText, TraceText, TraceText), \
                                    ("fiber", "name0", "name1", "name2", "name3")) \
-    x(FiberEnqueue,         FIBER, (FiberId, TraceProcessor, TraceProcessor, TraceEnqueueKind), ("fiber", "home", "target", "kind")) \
-    x(FiberWakeWhileSuspending, FIBER, (FiberId), ("fiber")) \
-    x(FiberRun,             FIBER, (FiberId, TraceProcessor), ("fiber", "queue")) \
-    x(FiberSwitchOut,       FIBER, (FiberId, const void *), ("fiber", "callback")) \
-    x(FiberSuspendCancel,   FIBER, (FiberId), ("fiber")) \
-    x(FiberSteal,           FIBER, (FiberId, TraceProcessor), ("fiber", "victim")) \
-    x(FiberStop,            FIBER, (FiberId, int32_t), ("fiber", "result")) \
-    x(ThreadModeEnter,      FIBER, (FiberId), ("fiber")) \
-    x(ThreadModeExit,       FIBER, (FiberId), ("fiber")) \
-    x(IoEnqueue,            IO,    (const void *, TraceProcessor, uint8_t, int32_t), ("future", "processor", "opcode", "fd")) \
-    x(IoSubmit,             IO,    (TraceProcessor, int32_t), ("processor", "count")) \
-    x(IoComplete,           IO,    (const void *, TraceProcessor, int32_t), ("future", "processor", "result")) \
-    x(IoCancel,             IO,    (const void *, TraceProcessor), ("future", "processor")) \
-    x(SleepStart,           SYNC,  (const void *, uint64_t), ("future", "ns")) \
-    x(SleepExpire,          SYNC,  (TraceProcessor, uint64_t), ("processor", "count")) \
-    x(SpinWait,             SCHED, (uint64_t, bool), ("waitNs", "hit")) \
-    x(Park,                 SCHED, (uint64_t, uint16_t, uint16_t, TraceParkKind), ("waitNs", "prefixIndex", "width", "kind")) \
-    x(Unpark,               SCHED, (TraceUnparkOutcome), ("outcome")) \
-    x(Doorbell,             SCHED, (TraceProcessor, TraceDoorbellKind), ("target", "kind")) \
-    x(DispatchPass,         SCHED, (uint32_t), ("dispatched")) \
-    x(StealVisit,           SCHED, (TraceProcessor, uint32_t, bool), ("victim", "stolen", "serviced")) \
-    x(Sweep,                SCHED, (TraceProcessor, TraceSweepHit), ("neighbor", "hit")) \
-    x(WindowVerdict,        WIDTH, (uint16_t, uint16_t, uint64_t, uint64_t, uint64_t, uint32_t, uint32_t, TraceWidthAction, uint16_t), \
+    EVENT(FiberEnqueue,         FIBER, (FiberId, TraceProcessor, TraceProcessor, TraceEnqueueKind), ("fiber", "home", "target", "kind")) \
+    EVENT(FiberWakeWhileSuspending, FIBER, (FiberId), ("fiber")) \
+    EVENT(FiberRun,             FIBER, (FiberId, TraceProcessor), ("fiber", "queue")) \
+    EVENT(FiberSwitchOut,       FIBER, (FiberId, const void *), ("fiber", "callback")) \
+    EVENT(FiberSuspendCancel,   FIBER, (FiberId), ("fiber")) \
+    EVENT(FiberSteal,           FIBER, (FiberId, TraceProcessor), ("fiber", "victim")) \
+    EVENT(FiberStop,            FIBER, (FiberId, int32_t), ("fiber", "result")) \
+    EVENT(ThreadModeEnter,      FIBER, (FiberId), ("fiber")) \
+    EVENT(ThreadModeExit,       FIBER, (FiberId), ("fiber")) \
+    EVENT(IoEnqueue,            IO,    (const void *, TraceProcessor, uint8_t, int32_t), ("future", "processor", "opcode", "fd")) \
+    EVENT(IoSubmit,             IO,    (TraceProcessor, int32_t), ("processor", "count")) \
+    EVENT(IoComplete,           IO,    (const void *, TraceProcessor, int32_t), ("future", "processor", "result")) \
+    EVENT(IoCancel,             IO,    (const void *, TraceProcessor), ("future", "processor")) \
+    EVENT(SleepStart,           SYNC,  (const void *, uint64_t), ("future", "ns")) \
+    EVENT(SleepExpire,          SYNC,  (TraceProcessor, uint64_t), ("processor", "count")) \
+    EVENT(SpinWait,             SCHED, (uint64_t, bool), ("waitNs", "hit")) \
+    EVENT(Park,                 SCHED, (uint64_t, uint16_t, uint16_t, TraceParkKind), ("waitNs", "prefixIndex", "width", "kind")) \
+    EVENT(Unpark,               SCHED, (TraceUnparkOutcome), ("outcome")) \
+    EVENT(Doorbell,             SCHED, (TraceProcessor, TraceDoorbellKind), ("target", "kind")) \
+    EVENT(DispatchPass,         SCHED, (uint32_t), ("dispatched")) \
+    EVENT(StealVisit,           SCHED, (TraceProcessor, uint32_t, bool), ("victim", "stolen", "serviced")) \
+    EVENT(Sweep,                SCHED, (TraceProcessor, TraceSweepHit), ("neighbor", "hit")) \
+    EVENT(WindowVerdict,        WIDTH, (uint16_t, uint16_t, uint64_t, uint64_t, uint64_t, uint32_t, uint32_t, TraceWidthAction, uint16_t), \
                                    ("prefixIndex", "width", "reward", "waste", "backlog", "peakDispatched", "lowWindows", "action", "target")) \
-    x(Grow,                 WIDTH, (uint16_t, TraceProcessor, TraceGrowDoor), ("from", "producer", "door")) \
-    x(GrowRefused,          WIDTH, (TraceProcessor, TraceGrowRefusal), ("producer", "reason")) \
-    x(Shrink,               WIDTH, (uint16_t, uint16_t, TraceProcessor), ("from", "to", "processor"))
+    EVENT(Grow,                 WIDTH, (uint16_t, TraceProcessor, TraceGrowDoor), ("from", "producer", "door")) \
+    EVENT(GrowRefused,          WIDTH, (TraceProcessor, TraceGrowRefusal), ("producer", "reason")) \
+    EVENT(Shrink,               WIDTH, (uint16_t, uint16_t, TraceProcessor), ("from", "to", "processor"))
 // clang-format on
 
 SILK_TRACE_DECLARE_PROVIDER(Scheduler, 0x0000, SILK_TRACE_SCHEDULER_GROUPS, SILK_TRACE_SCHEDULER_EVENTS)

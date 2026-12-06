@@ -23,15 +23,15 @@ namespace silk
 SILK_TRACE_ENUM(TraceTestColor, RED, GREEN, BLUE)
 
 // clang-format off
-#define TRACE_TEST_GROUPS(x) \
-    x(ALPHA, 40) \
-    x(BETA, 41)
+#define TRACE_TEST_GROUPS(GROUP) \
+    GROUP(ALPHA, 40) \
+    GROUP(BETA, 41)
 
-#define TRACE_TEST_EVENTS(x) \
-    x(Empty,    ALPHA, (), ()) \
-    x(Small,    ALPHA, (uint16_t, uint16_t, uint64_t), ("left", "right", "value")) \
-    x(Sequence, BETA,  (uint64_t), ("sequence")) \
-    x(Wide,     BETA,  (uint16_t, uint16_t, uint64_t, uint64_t, uint64_t, uint32_t, uint32_t, TraceTestColor), \
+#define TRACE_TEST_EVENTS(EVENT) \
+    EVENT(Empty,    ALPHA, (), ()) \
+    EVENT(Small,    ALPHA, (uint16_t, uint16_t, uint64_t), ("left", "right", "value")) \
+    EVENT(Sequence, BETA,  (uint64_t), ("sequence")) \
+    EVENT(Wide,     BETA,  (uint16_t, uint16_t, uint64_t, uint64_t, uint64_t, uint32_t, uint32_t, TraceTestColor), \
                        ("index", "width", "first", "second", "third", "fourth", "fifth", "color"))
 // clang-format on
 
@@ -39,23 +39,23 @@ SILK_TRACE_DECLARE_PROVIDER(TraceTest, 0x1000, TRACE_TEST_GROUPS, TRACE_TEST_EVE
 
 // Providers that clash with TraceTest: the same id page, a page that does not start on a page boundary, and a
 // group name that differs only in case.
-#define TRACE_CLASH_GROUPS(x) x(GAMMA, 42)
-#define TRACE_CLASH_EVENTS(x) x(Clash, GAMMA, (), ())
+#define TRACE_CLASH_GROUPS(GROUP) GROUP(GAMMA, 42)
+#define TRACE_CLASH_EVENTS(EVENT) EVENT(Clash, GAMMA, (), ())
 SILK_TRACE_DECLARE_PROVIDER(TraceClash, 0x1000, TRACE_CLASH_GROUPS, TRACE_CLASH_EVENTS)
 SILK_TRACE_DECLARE_PROVIDER(TraceMisaligned, 0x1800, TRACE_CLASH_GROUPS, TRACE_CLASH_EVENTS)
 // An application provider on a silk group bit, and one that declares a group twice.
-#define TRACE_LOW_BIT_GROUPS(x) x(LOWBIT, 7)
-#define TRACE_LOW_BIT_EVENTS(x) x(LowBit, LOWBIT, (), ())
+#define TRACE_LOW_BIT_GROUPS(GROUP) GROUP(LOWBIT, 7)
+#define TRACE_LOW_BIT_EVENTS(EVENT) EVENT(LowBit, LOWBIT, (), ())
 SILK_TRACE_DECLARE_PROVIDER(TraceLowBit, 0x5000, TRACE_LOW_BIT_GROUPS, TRACE_LOW_BIT_EVENTS)
-#define TRACE_TWICE_GROUPS(x) x(TWICE, 50) x(twice, 51)
-#define TRACE_TWICE_EVENTS(x) x(Twice, TWICE, (), ()) x(TwiceAgain, twice, (), ())
+#define TRACE_TWICE_GROUPS(GROUP) GROUP(TWICE, 50) GROUP(twice, 51)
+#define TRACE_TWICE_EVENTS(EVENT) EVENT(Twice, TWICE, (), ()) EVENT(TwiceAgain, twice, (), ())
 SILK_TRACE_DECLARE_PROVIDER(TraceTwice, 0x6000, TRACE_TWICE_GROUPS, TRACE_TWICE_EVENTS)
-#define TRACE_NAME_CLASH_GROUPS(x) x(alpha, 43)
-#define TRACE_NAME_CLASH_EVENTS(x) x(NameClash, alpha, (), ())
+#define TRACE_NAME_CLASH_GROUPS(GROUP) GROUP(alpha, 43)
+#define TRACE_NAME_CLASH_EVENTS(EVENT) EVENT(NameClash, alpha, (), ())
 SILK_TRACE_DECLARE_PROVIDER(TraceNameClash, 0x4000, TRACE_NAME_CLASH_GROUPS, TRACE_NAME_CLASH_EVENTS)
 // Application providers on silk's pages: refused whatever their name.
-#define TRACE_SILK_PAGE_GROUPS(x) x(SILKPAGE, 44)
-#define TRACE_SILK_PAGE_EVENTS(x) x(SilkPage, SILKPAGE, (), ())
+#define TRACE_SILK_PAGE_GROUPS(GROUP) GROUP(SILKPAGE, 44)
+#define TRACE_SILK_PAGE_EVENTS(EVENT) EVENT(SilkPage, SILKPAGE, (), ())
 SILK_TRACE_DECLARE_PROVIDER(TraceSchedulerPage, 0x0000, TRACE_SILK_PAGE_GROUPS, TRACE_SILK_PAGE_EVENTS)
 SILK_TRACE_DECLARE_PROVIDER(TraceTracerPage, 0xF000, TRACE_SILK_PAGE_GROUPS, TRACE_SILK_PAGE_EVENTS)
 
@@ -393,8 +393,8 @@ TEST_F(TraceTestFixture, RegisterProviderRejectsATakenPage)
 }
 
 // clang-format off
-#define TRACE_EARLY_GROUPS(x) x(EARLY, 45)
-#define TRACE_EARLY_EVENTS(x) x(EarlyEvent, EARLY, (uint32_t), ("value"))
+#define TRACE_EARLY_GROUPS(GROUP) GROUP(EARLY, 45)
+#define TRACE_EARLY_EVENTS(EVENT) EVENT(EarlyEvent, EARLY, (uint32_t), ("value"))
 // clang-format on
 SILK_TRACE_DECLARE_PROVIDER(TraceEarly, 0x3000, TRACE_EARLY_GROUPS, TRACE_EARLY_EVENTS)
 
