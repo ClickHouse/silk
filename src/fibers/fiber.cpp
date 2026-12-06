@@ -461,8 +461,7 @@ FiberId FiberScheduler::ProcessorState::allocateFiberId(uint8_t category) noexce
 
 // noinline: a fiber can move to another thread between two calls, so each call must read
 // schedulerProcessorNumber of the current thread and not reuse a thread pointer cached by the caller.
-__attribute__((noinline)) void
-FiberScheduler::ProcessorState::profileEvent(ProfileEventKind kind, uint8_t category, uint64_t durationCycles) noexcept
+__attribute__((noinline)) void FiberScheduler::profileEvent(ProfileEventKind kind, uint8_t category, uint64_t durationCycles) noexcept
 {
     // Each ring has one producer, also when a thief runs the service loop of a victim. reportLatency
     // merges all rings, so the ring only decides which CPU counts an overflow and which events it drops.
@@ -2407,8 +2406,8 @@ __attribute__((noinline)) bool FiberScheduler::handleCompletionQueueSlow(Process
             {
                 uint64_t nowCycles = Tsc::getCycles();
                 uint64_t submitCycles = processor->lastSubmitCycles.load(std::memory_order_relaxed);
-                ProcessorState::profileEvent(ProfileEventKind::IO_WAIT, future->category, nowCycles - future->submitTimestamp);
-                ProcessorState::profileEvent(ProfileEventKind::SQ_WAIT, future->category, submitCycles - future->submitTimestamp);
+                profileEvent(ProfileEventKind::IO_WAIT, future->category, nowCycles - future->submitTimestamp);
+                profileEvent(ProfileEventKind::SQ_WAIT, future->category, submitCycles - future->submitTimestamp);
             }
 
             int result = cqe->res;
@@ -2464,7 +2463,7 @@ __attribute__((noinline)) bool FiberScheduler::handleCompletionQueueSlow(Process
     if (didWork && processor->profiler)
     {
         uint64_t durationCycles = entryCycles - processor->lastServiceCycles.load(std::memory_order_relaxed);
-        ProcessorState::profileEvent(ProfileEventKind::CQ_WAIT, 0, durationCycles);
+        profileEvent(ProfileEventKind::CQ_WAIT, 0, durationCycles);
     }
 
     return didWork;
@@ -2623,12 +2622,11 @@ void FiberScheduler::runFiber(Fiber * fiber, CpuTimer * timer) noexcept
         if (processor->profiler)
         {
             runStartCycles = Tsc::getCycles();
-            ProcessorState::profileEvent(ProfileEventKind::READY_WAIT, fiber->fiberId.category, runStartCycles - fiber->submitTimestamp);
+            profileEvent(ProfileEventKind::READY_WAIT, fiber->fiberId.category, runStartCycles - fiber->submitTimestamp);
 
             if (fiber->suspendTimestamp)
             {
-                ProcessorState::profileEvent(
-                    ProfileEventKind::SUSPEND_WAIT, fiber->fiberId.category, fiber->submitTimestamp - fiber->suspendTimestamp);
+                profileEvent(ProfileEventKind::SUSPEND_WAIT, fiber->fiberId.category, fiber->submitTimestamp - fiber->suspendTimestamp);
                 fiber->suspendTimestamp = 0;
             }
         }
@@ -2662,7 +2660,7 @@ void FiberScheduler::runFiber(Fiber * fiber, CpuTimer * timer) noexcept
     {
         if (processor->profiler)
         {
-            ProcessorState::profileEvent(ProfileEventKind::FIBER_RUN, fiber->fiberId.category, Tsc::getCycles() - runStartCycles);
+            profileEvent(ProfileEventKind::FIBER_RUN, fiber->fiberId.category, Tsc::getCycles() - runStartCycles);
         }
 
         timer->reset(simpleCounters[SCHEDULER_SYSTEM_TIME], fiber->processorNumber);
