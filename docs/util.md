@@ -260,6 +260,10 @@ ASSERT(index < size, "index {} out of range [0, {})", index, size);
 
 ---
 
+## Tracer (`trace.h`)
+
+An in-memory event tracer with one ring of 32-byte records per thread, so a probe takes no lock: a disabled probe is a load and a branch, an enabled one about 13 ns. Events are declared once per provider with typed, named arguments, and the readout tools decode them from the schema in the dump. The design, the scheduler events and the readout are in `docs/trace.md`.
+
 ## Logger (`logger.h`)
 
 Thread-safe structured logger with a global level filter. Use the macros:
