@@ -33,6 +33,9 @@ namespace silk
 // Constants.
 //
 
+/** Under the latency width policy, a fiber that runs this many latency targets holds its processor - the hog check. */
+static constexpr uint64_t HOLD_LIMIT_TARGETS = 10;
+
 static constexpr uint64_t CQE_TAG_CANCEL = 0;
 static constexpr uint64_t CQE_TAG_DOORBELL = 1;
 static constexpr uint64_t CQE_TAG_WAKEUP = 2;
@@ -362,6 +365,12 @@ struct FiberScheduler::ProcessorState
         // serviceLoopLock by the owner or a claiming helper. Bounds CQE dwell for
         // CQ_WAIT; foreign sweeps read it to spot unchecked queues.
         std::atomic<uint64_t> lastServiceCycles{};
+
+        // Start (TSC cycles) of the fiber the owner runs now, zero between fibers; stamped
+        // only under the latency width policy. An old stamp with fibers queued means the
+        // running fiber holds the processor past the latency target, so the queued ones
+        // wait past it too; producers and sweeps read it.
+        std::atomic<uint64_t> runningSinceCycles{};
 
         // Timestamp (TSC cycles) of the most recent io_uring_submit call.
         // Read in submitIo (time-gate) and handleCompletionQueue (SQ_WAIT

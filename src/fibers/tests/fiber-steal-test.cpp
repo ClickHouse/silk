@@ -368,6 +368,9 @@ int main(int argc, char ** argv)
     }
 
     silk::FiberScheduler::Options options;
+#ifdef SILK_STEAL_TEST_LATENCY_POLICY
+    options.cpuWidthPolicy = silk::FiberScheduler::CpuWidthPolicy::LATENCY;
+#endif
     if (pairsFound == 2)
     {
         CPU_ZERO(&options.cpuMask);

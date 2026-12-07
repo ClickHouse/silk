@@ -25,7 +25,7 @@ public:
         /** Expired-empty waits since the window start - waste. */
         uint64_t wasteCount = 0;
 
-        /** Excess dispatches - fibers that ran behind two others - accumulated over the window. */
+        /** Excess dispatches - fibers that ran behind two others - accumulated over the window; the occupancy policy grows on it. */
         uint64_t backlogCount = 0;
 
         /** Deepest single dispatch pass of the window. */
@@ -33,6 +33,18 @@ public:
 
         /** Consecutive shrink-eligible windows; a shrink needs a sustained run. */
         uint32_t lowWindowCount = 0;
+
+        /** When the owner last returned from a park - a ready wait before it is wake latency, not queueing. */
+        uint64_t awakeSinceCycles = 0;
+
+        /** Start of the current latency interval. */
+        uint64_t latencyIntervalStartCycles = 0;
+
+        /** Ready waits counted in the latency interval. */
+        uint32_t readyWaitCount = 0;
+
+        /** Ready waits over the latency target in the latency interval. */
+        uint32_t lateWaitCount = 0;
 
         /** Account a wait outcome: rewarded by arriving work is demand, expired empty is waste. */
         void countWait(bool rewarded) noexcept
@@ -73,7 +85,7 @@ public:
         SHRINK,
     };
 
-    /** One window verdict; a SHRINK moves the width down to width by CAS. */
+    /** One verdict; a SHRINK moves the width down to width by CAS, a GROW starts count processors. */
     struct Decision
     {
         /** The move the caller executes. */
@@ -81,10 +93,25 @@ public:
 
         /** The width the SHRINK drops to. */
         uint16_t width = 0;
+
+        /** The processors the GROW starts. */
+        uint16_t count = 1;
     };
 
-    /** Set the window length; called once at scheduler initialization. */
-    void initialize(uint64_t windowCycles_) noexcept { windowCycles = windowCycles_; }
+    /**
+     * Set the window length and the latency policy; called once at scheduler initialization.
+     * A zero latencyTargetCycles_ selects the occupancy policy and paces growth by the window.
+     */
+    void initialize(uint64_t windowCycles_, uint64_t latencyTargetCycles_, uint64_t growPaceCycles_) noexcept;
+
+    /** True when growth follows ready waits instead of backlog. */
+    bool isLatencyPolicy() const noexcept { return latencyTargetCycles != 0; }
+
+    /** Drop the ready waits of the current latency interval. */
+    void clearReadyWaits(Window * state) noexcept;
+
+    /** Account the ready wait of a dispatched fiber; a completed latency interval may ask to GROW. */
+    Decision countReadyWait(Window * state, uint64_t waitCycles, uint16_t width, uint16_t widthTotal, uint64_t nowCycles) noexcept;
 
     /**
      * Evaluate a member's completed window: a backlogged window votes to grow, a
@@ -115,7 +142,7 @@ public:
     {
         // One growth per window fleet-wide - steal traffic needs a window to re-home
         // the last member's share before the next one can prove demand.
-        if (nowCycles - lastGrowCycles.load(std::memory_order_relaxed) < windowCycles)
+        if (nowCycles - lastGrowCycles.load(std::memory_order_relaxed) < growPaceCycles)
         {
             return false;
         }
@@ -123,12 +150,12 @@ public:
         return width != widthTotal;
     }
 
-    /** Claim the one growth per window - the pace ticket; a fresh growth or a lost race refuses. */
+    /** Claim the one growth per pace - the pace ticket; a fresh growth or a lost race refuses. */
     bool claimGrow(uint64_t nowCycles) noexcept
     {
         uint64_t growCycles = lastGrowCycles.load(std::memory_order_relaxed);
 
-        if (nowCycles - growCycles < windowCycles)
+        if (nowCycles - growCycles < growPaceCycles)
         {
             return false;
         }
@@ -160,6 +187,15 @@ private:
      */
     static constexpr uint64_t GROW_BACKLOG_COUNT = 16;
 
+    /** The latency interval in latency targets. */
+    static constexpr uint64_t LATENCY_INTERVAL_TARGETS = 10;
+
+    /** Ready waits a latency interval needs before its late share can grow the width. */
+    static constexpr uint32_t LATENCY_MIN_WAIT_COUNT = 8;
+
+    /** A latency interval grows when more than one in this many ready waits were late. */
+    static constexpr uint32_t LATE_SHARE_DIVISOR = 4;
+
     //
     // Helpers.
     //
@@ -173,6 +209,15 @@ private:
 
     /** The window length in TSC cycles - the width-adaptation time constant. */
     uint64_t windowCycles = 0;
+
+    /** The minimum gap between two growths fleet-wide - the window under the occupancy policy. */
+    uint64_t growPaceCycles = 0;
+
+    /** The ready wait the latency policy keeps fibers under; zero under the occupancy policy. */
+    uint64_t latencyTargetCycles = 0;
+
+    /** The latency interval length. */
+    uint64_t latencyIntervalCycles = 0;
 
     /** The last growth's stamp, from any door - the growth pace and the shrink holdoff. */
     std::atomic<uint64_t> lastGrowCycles{};

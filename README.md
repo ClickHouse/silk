@@ -228,6 +228,7 @@ A config has a `params` section and a `pipeline` section. `params` declares the 
 | `--flamegraph` | | Profile the run and generate flamegraph SVG |
 | `--print-counters` | | Print perf counters after the run |
 | `--disable-cpu-adjust` | | Pin the scheduler CPU width at full (static-width baselines) |
+| `--latency-target-ns` | `0` | Grow the CPU width on ready-queue waits over this target (the latency width policy); 0 grows on backlog |
 | `--timeout SECONDS` | 180 | Per-run timeout (0=none) |
 
 ```

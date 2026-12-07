@@ -101,6 +101,7 @@ SIMULATOR_HELP = {
     "param": "override a config param; repeatable, comma-separated pairs allowed",
     "print_counters": "print the scheduler-latency histograms and counters after the run",
     "disable_cpu_adjust": "pin the scheduler CPU width at full (static-width baselines)",
+    "latency_target_ns": "widen the CPU width on ready waits over this target in ns (0: on backlog)",
 }
 
 # The list fields whose flag takes one value per occurrence, so a positional may follow it.
