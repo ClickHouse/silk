@@ -102,7 +102,7 @@ Public headers live under `include/silk/<component>/` and are included as `<silk
 
 - errno-only error model: `noexcept` + `int` errno returns; no `Result<T>`, no exceptions
 - Convention is an `int` errno return plus a trailing `silk::Error *`, driven by the `SILK_CHECK_*` macros and `SILK_SCOPE_EXIT`
-- Only the error macros push (`SILK_RETURN_ERROR` / `SILK_CHECK_ERROR` / `SILK_CHECK_BOOL`) — never call `error->push*` by hand; a bare `ENOENT` stays bare
+- Only the error macros push (`SILK_RETURN_ERROR` / `SILK_CHECK_ERROR` / `SILK_CHECK_BOOL`, and `SILK_PUSH_ERROR` where the caller goes on past the push) — never call `error->push*` by hand, nor wrap a macro in a helper whose frame then names the helper; a bare `ENOENT` stays bare
 - After a failing syscall, capture errno immediately: `int r = errno; return r;` — never return or use `errno` after any call that might clobber it
 - Log format is errno first: `r=%d`, then context, then `error.format()`
 - `silk::strerror` for errno strings (thread-safe; omit on nullptr)
