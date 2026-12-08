@@ -204,8 +204,11 @@ public:
      * Initialize the scheduler and start per-CPU scheduler threads.
      * Must be called once before any other FiberScheduler method.
      * @param options  Optional configuration; defaults are used when null.
+     * @return         0 on success, or the errno of a per-CPU file descriptor or io_uring ring that could not be
+     *                 created (EMFILE at RLIMIT_NOFILE, ENOMEM when the ring memory exceeds RLIMIT_MEMLOCK). On failure
+     *                 the scheduler is not initialized, and initialize can be called again.
      */
-    static void initialize(const Options * options = nullptr) noexcept;
+    [[nodiscard]] static int initialize(const Options * options = nullptr) noexcept;
 
     /**
      * Return the active configuration. Set by initialize; immutable thereafter.

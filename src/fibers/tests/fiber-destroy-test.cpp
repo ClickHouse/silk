@@ -96,7 +96,8 @@ int DestroyTest::runChildCycle(pid_t parent) noexcept
 
     installCrashDumper();
     silk::initialize();
-    FiberScheduler::initialize();
+    r = FiberScheduler::initialize();
+    SILK_ASSERT(!r, "could not initialize the fiber scheduler: r=%d", r);
 
     FiberFuture futures[FIBER_COUNT];
 

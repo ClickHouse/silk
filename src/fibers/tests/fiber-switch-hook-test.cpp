@@ -186,9 +186,10 @@ int main(int argc, char ** argv)
         .fiberSuspend = silk::SwitchHookTest::onFiberSuspend,
         .fiberResume = silk::SwitchHookTest::onFiberResume,
     };
-    silk::FiberScheduler::initialize(&options);
+    int r = silk::FiberScheduler::initialize(&options);
+    SILK_ASSERT(!r, "could not initialize the fiber scheduler: r=%d", r);
 
-    int r = RUN_ALL_TESTS();
+    r = RUN_ALL_TESTS();
 
     silk::FiberScheduler::destroy();
     silk::destroy();

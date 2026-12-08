@@ -303,7 +303,10 @@ struct FiberScheduler::CpuTimer
  */
 struct FiberScheduler::ProcessorState
 {
-    void initialize(uint16_t cpu) noexcept;
+    /** The value of initializeResult until runScheduler has finished the initialization. */
+    static constexpr int kInitializePending = -1;
+
+    int initialize(uint16_t cpu) noexcept;
     void destroy() noexcept;
 
     FiberId allocateFiberId(uint8_t category) noexcept;
@@ -394,10 +397,10 @@ struct FiberScheduler::ProcessorState
     // CPU's cache and never invalidated by a neighboring writer.
     struct alignas(kCacheLineSize)
     {
-        // Set to true by runScheduler after initialization completes. Read-only
-        // afterwards: the steal loop and the backlog sweep check it before touching
-        // the ring, and FiberScheduler spins on it before spawning worker threads.
-        std::atomic<bool> initialized{};
+        // Set by runScheduler after initialization: 0 on success, or the errno of the
+        // failure. Read-only afterwards: the steal loop and the backlog sweep touch the
+        // ring only when it is 0, and FiberScheduler spins on it before spawning worker threads.
+        std::atomic<int> initializeResult{kInitializePending};
 
         // eventfd used as a wakeup doorbell by external threads and destroy; a
         // persistent IORING_OP_POLL_ADD_MULTI SQE delivers a CQE to the ring each

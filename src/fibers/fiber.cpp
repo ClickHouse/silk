@@ -377,7 +377,7 @@ static void accountRingMemoryMappings(const io_uring & ring, MemoryMapCallback *
     }
 }
 
-void FiberScheduler::ProcessorState::initialize(uint16_t cpu) noexcept
+int FiberScheduler::ProcessorState::initialize(uint16_t cpu) noexcept
 {
     SILK_ASSERT(cpu < kInvalidProcessorNumber);
     number = cpu;
@@ -385,11 +385,22 @@ void FiberScheduler::ProcessorState::initialize(uint16_t cpu) noexcept
     readyQueue.initialize(options.readyQueueCapacity);
 
     eventFd = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-    SILK_ASSERT(eventFd >= 0);
+    if (eventFd < 0)
+    {
+        int r = errno;
+        return r;
+    }
 
+    // Without CAP_IPC_LOCK the ring memory counts against RLIMIT_MEMLOCK, which all processes
+    // of the user share, so this can fail with ENOMEM.
     io_uring_params params{};
     int r = ::io_uring_queue_init_params(options.ioUringQueueSize, &ring, &params);
-    SILK_ASSERT(!r);
+    if (r < 0)
+    {
+        // destroy skips a processor with no eventfd.
+        ::close(std::exchange(eventFd, -1));
+        return -r;
+    }
 
     // The kernel queues overflowing CQEs (failing submit with EBUSY) rather than dropping completions,
     // so a transiently full CQ never silently loses one - submitIo relies on it.
@@ -420,6 +431,7 @@ void FiberScheduler::ProcessorState::initialize(uint16_t cpu) noexcept
     lastServiceCycles.store(nowCycles, std::memory_order_relaxed);
     lastSubmitCycles.store(nowCycles, std::memory_order_relaxed);
     windowStartCycles = nowCycles;
+    return 0;
 }
 
 void FiberScheduler::ProcessorState::destroy() noexcept
@@ -793,16 +805,17 @@ cpu_set_t FiberScheduler::defaultCpuMask() noexcept
     return cpuSet;
 }
 
-void FiberScheduler::initialize(const Options * userOptions) noexcept
+int FiberScheduler::initialize(const Options * userOptions) noexcept
 {
     SILK_ASSERT(!scheduler);
 
-    REGISTER_SIMPLE_COUNTERS(&simpleCounters, FIBER_SIMPLE_COUNTERS);
-
-    if (userOptions)
+    // The counters stay registered after a failed initialize, so a retry uses them again.
+    if (!simpleCounters.count)
     {
-        options = *userOptions;
+        REGISTER_SIMPLE_COUNTERS(&simpleCounters, FIBER_SIMPLE_COUNTERS);
     }
+
+    options = userOptions ? *userOptions : Options();
 
     SILK_ASSERT(options.fiberStackSize >= getPageSize() && (options.fiberStackSize % getPageSize()) == 0);
     SILK_ASSERT(options.readyQueueCapacity >= 2 && (options.readyQueueCapacity & (options.readyQueueCapacity - 1)) == 0);
@@ -891,16 +904,31 @@ void FiberScheduler::initialize(const Options * userOptions) noexcept
         }
     }
 
+    // Wait for every processor, also after a failure: destroy reads the processor state
+    // that a scheduler thread writes while it initializes.
     for (uint16_t cpu = 0; cpu < scheduler->processorCount; ++cpu)
     {
         if (CPU_ISSET(cpu, &scheduler->activeMask))
         {
             ProcessorState * processor = &scheduler->processorState[cpu];
-            while (!processor->initialized.load(std::memory_order_acquire))
+            int processorResult = processor->initializeResult.load(std::memory_order_acquire);
+            while (processorResult == ProcessorState::kInitializePending)
             {
                 cpuPause();
+                processorResult = processor->initializeResult.load(std::memory_order_acquire);
+            }
+
+            if (!r)
+            {
+                r = processorResult;
             }
         }
+    }
+
+    if (r)
+    {
+        destroy();
+        return r;
     }
 
     scheduler->workerThreadCount = scheduler->schedulerThreadCount;
@@ -910,6 +938,8 @@ void FiberScheduler::initialize(const Options * userOptions) noexcept
     {
         scheduler->workerThreads[i] = std::thread(runThreadWorker);
     }
+
+    return 0;
 }
 
 void FiberScheduler::buildStealCandidates() noexcept
@@ -1699,8 +1729,12 @@ void FiberScheduler::runScheduler(ProcessorState * processor) noexcept
 
     // Initialize per-CPU resources pinned to this CPU so that mmap'd memory
     // (io_uring rings, eventfd) is allocated on the local NUMA node.
-    processor->initialize(processor->number);
-    processor->initialized.store(true, std::memory_order_release);
+    r = processor->initialize(processor->number);
+    processor->initializeResult.store(r, std::memory_order_release);
+    if (r)
+    {
+        return;
+    }
 
     uint64_t idleSinceCycles = Tsc::getCycles();
     uint64_t waitNs = 0;
@@ -1837,7 +1871,7 @@ bool FiberScheduler::runStealLoop(ProcessorState * processor, uint64_t idleSince
         ProcessorState * victim = &scheduler->processorState[candidate->processorNumber];
 
         // Skip uninitialized processors.
-        if (!victim->initialized.load(std::memory_order_acquire))
+        if (victim->initializeResult.load(std::memory_order_acquire) != 0)
         {
             continue;
         }
@@ -1989,7 +2023,7 @@ bool FiberScheduler::sweepBacklog(ProcessorState * processor) noexcept
         }
 
         ProcessorState * neighbor = &scheduler->processorState[candidate->processorNumber];
-        if (!neighbor->initialized.load(std::memory_order_acquire))
+        if (neighbor->initializeResult.load(std::memory_order_acquire) != 0)
         {
             continue;
         }
