@@ -805,7 +805,8 @@ int main(int argc, char ** argv)
     if (!cfg.useThreads)
     {
         silk::FiberScheduler::Options options{.enableProfiler = cfg.printCounters};
-        silk::FiberScheduler::initialize(&options);
+        int r = silk::FiberScheduler::initialize(&options);
+        SILK_ASSERT(!r, "could not initialize the fiber scheduler: r=%d", r);
     }
 
     if (cfg.useThreads)
