@@ -310,7 +310,6 @@ struct FiberScheduler::ProcessorState
     void destroy() noexcept;
 
     FiberId allocateFiberId(uint8_t category) noexcept;
-    void profileEvent(ProfileEventKind kind, uint8_t category, uint64_t durationCycles) noexcept;
 
     void wakeThread() noexcept;
     bool parkThread(uint64_t waitNs, CpuTimer * timer) noexcept;

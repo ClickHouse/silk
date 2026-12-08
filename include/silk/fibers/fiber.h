@@ -794,6 +794,8 @@ private:
     static bool handleExpiredWaiters(ProcessorState * processor) noexcept;
     static void handleExpiredWaitersSlow(ProcessorState * processor, SleepFuture * sleepFuture, uint64_t nowCycles) noexcept;
     static void runFiber(Fiber * fiber, CpuTimer * timer) noexcept;
+    /** Record a profile event into the profiler of the calling scheduler thread; any other thread drops it. */
+    static void profileEvent(ProfileEventKind kind, uint8_t category, uint64_t durationCycles) noexcept;
     static void runThreadWorker() noexcept;
 
     //
