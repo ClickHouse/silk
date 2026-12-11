@@ -80,9 +80,6 @@ static void storeExceptionState(const CxaEhGlobals & state) noexcept
 // on every thread to list RUNNING fibers.
 thread_local Fiber * threadFiber = nullptr;
 
-// Set for the lifetime of a scheduler thread. A scheduler thread must never block
-// on the proxy path - a blocked scheduler thread stops draining its ring and wedges
-// the processor - so the proxy park fails loud when this is set.
 // With the musl libc bundled in ClickHouse, the file descriptors visible to the program are a
 // pseudorandom encoding of the kernel descriptors, which libc translates in every syscall (see
 // contrib/musl/src/internal/fdmap.h in ClickHouse). The kernel reads the descriptors of io_uring
@@ -114,6 +111,9 @@ static int fromNewKernelFd(int kernelFd) noexcept
 }
 #endif
 
+// Set for the lifetime of a scheduler thread. A scheduler thread must never block
+// on the proxy path - a blocked scheduler thread stops draining its ring and wedges
+// the processor - so the proxy park fails loud when this is set.
 static thread_local bool schedulerThread = false;
 
 Fiber::Fiber(bool isProxyFiber) noexcept
