@@ -48,6 +48,8 @@ namespace silk
 
 FiberScheduler::Options FiberScheduler::options;
 FiberScheduler::SchedulerState * FiberScheduler::scheduler;
+std::atomic<uint32_t> FiberScheduler::fiberSpecificKeyCount;
+FiberSpecificDtor * FiberScheduler::fiberSpecificDtors[FIBER_SPECIFIC_KEY_COUNT];
 
 Perf::CounterGroup simpleCounters;
 
@@ -1210,6 +1212,8 @@ FiberScheduler::ProxyFiberSlot::~ProxyFiberSlot() noexcept
         SILK_ASSERT_DEBUG(!r);
         SILK_ASSERT_DEBUG(!semaphoreValue, "a proxy fiber left its thread with a pending wakeup: value=%d", semaphoreValue);
 
+        destroyFiberSpecific(fiber);
+
         if (scheduler)
         {
             fiber->changeState(FiberState::RUNNING, FiberState::STOPPED);
@@ -1270,6 +1274,33 @@ void FiberScheduler::freeFiber(Fiber * fiber) noexcept
 
     fiber->deinitialize();
     scheduler->fiberPool.deallocate(fiber);
+}
+
+void FiberScheduler::destroyFiberSpecific(Fiber * fiber) noexcept
+{
+    for (FiberSpecificKey key = 0; key < FIBER_SPECIFIC_KEY_COUNT; ++key)
+    {
+        void * value = std::exchange(fiber->specific[key], nullptr);
+
+        if (value && fiberSpecificDtors[key])
+        {
+            fiberSpecificDtors[key](value);
+        }
+    }
+}
+
+FiberSpecificKey FiberScheduler::createFiberSpecificKey(FiberSpecificDtor * destructor) noexcept
+{
+    FiberSpecificKey key = fiberSpecificKeyCount.fetch_add(1, std::memory_order_relaxed);
+    SILK_ASSERT(key < FIBER_SPECIFIC_KEY_COUNT, "all fiber-specific keys are in use: count=%u", FIBER_SPECIFIC_KEY_COUNT);
+
+    fiberSpecificDtors[key] = destructor;
+    return key;
+}
+
+void FiberScheduler::setFiberSpecific(Fiber * fiber, FiberSpecificKey key, void * value) noexcept
+{
+    fiber->specific[key] = value;
 }
 
 bool FiberScheduler::schedule(Fiber * fiber) noexcept
@@ -2682,6 +2713,8 @@ void FiberScheduler::runFiber(Fiber * fiber, CpuTimer * timer) noexcept
     {
         fiber->parametersDtor(fiber->parameters);
     }
+
+    destroyFiberSpecific(fiber);
 
     if (fiber->waitingFuture)
     {
