@@ -227,6 +227,9 @@ public:
     // Calls fiberMain with its parameter type; set by run. Placed after parameters so it does not shift them.
     FiberMainInvoker * fiberMainInvoker = nullptr;
 
+    // Per-fiber values, one per key.
+    void * specific[FIBER_SPECIFIC_KEY_COUNT] = {};
+
     // This fiber's saved C++ exception-propagation state, swapped with the thread's on each context
     // switch so an exception crossing the switch is not corrupted by another fiber sharing the thread.
     // Placed last so it does not shift the offset-pinned fields above.
@@ -250,6 +253,7 @@ public:
 static_assert(alignof(Fiber) >= 8);
 
 static_assert(offsetof(Fiber, parameters) == FIBER_PARAMETERS_OFFSET);
+static_assert(offsetof(Fiber, specific) == FIBER_SPECIFIC_OFFSET);
 
 using WaitStack = LockFreeStack<Fiber, &Fiber::stackEntry>;
 using SuspendedList = List<Fiber, &Fiber::suspendedEntry>;
