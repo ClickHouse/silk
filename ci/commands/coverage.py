@@ -13,7 +13,7 @@ class _FileInfo(TypedDict):
     branches: dict[int, list[int]]
 
 
-def _lcov_to_cobertura(lcov_path: str, xml_path: str) -> None:
+def _lcov_to_cobertura(lcov_path: str, xml_path: str) -> tuple[int, int, int, int]:
     files: dict[str, _FileInfo] = {}
     current: str | None = None
 
@@ -138,6 +138,13 @@ def _lcov_to_cobertura(lcov_path: str, xml_path: str) -> None:
         handle.write('<?xml version="1.0" ?>\n')
         tree.write(handle, encoding="unicode", xml_declaration=False)
 
+    return (
+        total_lines_valid,
+        total_lines_hit,
+        total_branches_valid,
+        total_branches_hit,
+    )
+
 
 def gen_coverage_report(preset: str, profiles_dir: str) -> None:
     build_dir = os.path.join(ROOT, f"build/{preset}")
@@ -195,8 +202,21 @@ def gen_coverage_report(preset: str, profiles_dir: str) -> None:
         )
 
     xml_path = os.path.join(build_dir, "coverage.xml")
-    _lcov_to_cobertura(lcov_path, xml_path)
+    lines_valid, lines_hit, branches_valid, branches_hit = _lcov_to_cobertura(
+        lcov_path, xml_path
+    )
 
+    line_pct = 100 * lines_hit / lines_valid if lines_valid else 0.0
+    branch_pct = 100 * branches_hit / branches_valid if branches_valid else 0.0
+    log.info(
+        "coverage: lines %d/%d (%.2f%%), branches %d/%d (%.2f%%)",
+        lines_hit,
+        lines_valid,
+        line_pct,
+        branches_hit,
+        branches_valid,
+        branch_pct,
+    )
     log.info("coverage report: %s/index.html", report_dir)
     log.info("coverage lcov:   %s", lcov_path)
     log.info("coverage xml:    %s", xml_path)

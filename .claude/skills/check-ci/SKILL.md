@@ -7,7 +7,7 @@ Always fetch the CI result JSON before reading code or proposing fixes.
 
 ## Determining PR, sha, and workflow name
 
-**From a Praktika report URL** (e.g. `https://silk-artifacts-eu-north-1.s3.amazonaws.com/json.html?PR=12&sha=abc123&name_0=PR`):
+**From a Praktika report URL** (e.g. `https://silk-artifacts-eu-north-1.s3.amazonaws.com/report.html?PR=12&sha=abc123&name_0=PR`):
 - Extract `PR`, `sha`, `name_0` from query params
 - Normalize `name_0`: lowercase + spaces → underscores (e.g. `"PR"` → `"pr"`)
 

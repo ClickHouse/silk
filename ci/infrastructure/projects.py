@@ -6,7 +6,7 @@ from praktika.infrastructure.cloud import CloudInfrastructure
 _PRAKTIKA_PACKAGE_BASE_URL = (
     "https://praktika-artifacts-eu-north-1.s3.amazonaws.com/packages"
 )
-_PRAKTIKA_VERSION = "0.1.35.dev0+gf4027a12c839"
+_PRAKTIKA_VERSION = "0.1.35.dev0+gcd7bb96605ef"
 _VERSION_URL = _PRAKTIKA_VERSION.replace("+", "%2B")
 _PRAKTIKA_WHL = f"{_PRAKTIKA_PACKAGE_BASE_URL}/praktika-{_VERSION_URL}-py3-none-any.whl"
 _PRAKTIKA_CONTROLLER_WHL = (
@@ -162,7 +162,7 @@ def _praktika_launch_user_data():
 
 # Bump on any change to the image content (OS packages, the baked venv, the
 # controller contract, or the Silk components) so AWS re-bakes a fresh AMI.
-image_recipe_version = "1.1.0"
+image_recipe_version = "1.1.1"
 
 _RUNTIME_BASE_VENV = "praktika-runtime"
 
@@ -265,6 +265,9 @@ PROJECTS = [
                 size=0,
                 max_size=50,
                 volume_size_gb=100,
+                # Keep one warm runner so the Config Workflow job, which gates
+                # every pipeline, does not wait on a cold scale-up.
+                capacity_reserve=1,
                 image_builder=_IMAGE_BUILDERS_BY_NAME["ci-arm64-image"],
                 allowed_ssm_parameters=[],
                 user_data=_praktika_launch_user_data(),
