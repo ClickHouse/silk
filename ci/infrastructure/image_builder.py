@@ -24,8 +24,12 @@ from praktika.infrastructure import ImageBuilder
 # still resolves at deploy time. Bump the Ubuntu major here to move the OS.
 AMI_AL2023_ARM64 = "/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-6.1-arm64"
 AMI_AL2023_X86_64 = "/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-6.1-x86_64"
-AMI_UBUNTU_26_04_ARM64 = "/aws/service/canonical/ubuntu/server/26.04/stable/current/arm64/hvm/ebs-gp3/ami-id"
-AMI_UBUNTU_26_04_X86_64 = "/aws/service/canonical/ubuntu/server/26.04/stable/current/amd64/hvm/ebs-gp3/ami-id"
+AMI_UBUNTU_26_04_ARM64 = (
+    "/aws/service/canonical/ubuntu/server/26.04/stable/current/arm64/hvm/ebs-gp3/ami-id"
+)
+AMI_UBUNTU_26_04_X86_64 = (
+    "/aws/service/canonical/ubuntu/server/26.04/stable/current/amd64/hvm/ebs-gp3/ami-id"
+)
 
 
 def _is_arm(instance_types: List[str]) -> bool:
@@ -52,8 +56,8 @@ def _write_file_from_base64(path: str, content: str) -> str:
 _ROOT_FAST_MOUNT_COMMAND = (
     'case "$(findmnt -no FSTYPE /)" in '
     'ext2|ext3|ext4) tune2fs -o journal_data_writeback,nobarrier "$(findmnt -no SOURCE /)" ;; '
-    '*) ;; '
-    'esac'
+    "*) ;; "
+    "esac"
 )
 
 
@@ -64,7 +68,7 @@ def _setup_component(name: str, *, with_docker: bool):
         # full curl. Allow dnf to replace the minimal package so Python does
         # not get skipped by a curl/curl-minimal solver conflict.
         "dnf install -y --allowerasing python3.13 python3.13-pip git jq unzip",
-        "cd /tmp && curl -fsSL \"https://awscli.amazonaws.com/awscli-exe-linux-$(uname -m).zip\" -o awscliv2.zip && unzip -q awscliv2.zip && ./aws/install && rm -rf awscliv2.zip aws",
+        'cd /tmp && curl -fsSL "https://awscli.amazonaws.com/awscli-exe-linux-$(uname -m).zip" -o awscliv2.zip && unzip -q awscliv2.zip && ./aws/install && rm -rf awscliv2.zip aws',
         "dnf install -y amazon-cloudwatch-agent",
         "ln -sf /usr/bin/python3.13 /usr/local/bin/python3",
         "curl -fsSL https://cli.github.com/packages/rpm/gh-cli.repo -o /etc/yum.repos.d/gh-cli.repo",
@@ -151,11 +155,11 @@ def _ubuntu_setup_component(name: str, *, with_docker: bool, packages=None):
         "mkdir -p -m 755 /etc/apt/keyrings /etc/apt/sources.list.d",
         "out=$(mktemp) && wget -nv -O$out https://cli.github.com/packages/githubcli-archive-keyring.gpg && cat $out > /etc/apt/keyrings/githubcli-archive-keyring.gpg && rm -f $out",
         "chmod go+r /etc/apt/keyrings/githubcli-archive-keyring.gpg",
-        "echo \"deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main\" > /etc/apt/sources.list.d/github-cli.list",
+        'echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" > /etc/apt/sources.list.d/github-cli.list',
         "apt-get update",
         "DEBIAN_FRONTEND=noninteractive apt-get install --yes --no-install-recommends gh",
-        "cd /tmp && curl -fsSL \"https://awscli.amazonaws.com/awscli-exe-linux-$(uname -m).zip\" -o awscliv2.zip && unzip -q awscliv2.zip && ./aws/install && rm -rf awscliv2.zip aws",
-        "deb_arch=$(dpkg --print-architecture); wget --directory-prefix=/tmp \"https://s3.amazonaws.com/amazoncloudwatch-agent/ubuntu/${deb_arch}/latest/amazon-cloudwatch-agent.deb\" \"https://s3.amazonaws.com/amazoncloudwatch-agent/ubuntu/${deb_arch}/latest/amazon-cloudwatch-agent.deb.sig\"",
+        'cd /tmp && curl -fsSL "https://awscli.amazonaws.com/awscli-exe-linux-$(uname -m).zip" -o awscliv2.zip && unzip -q awscliv2.zip && ./aws/install && rm -rf awscliv2.zip aws',
+        'deb_arch=$(dpkg --print-architecture); wget --directory-prefix=/tmp "https://s3.amazonaws.com/amazoncloudwatch-agent/ubuntu/${deb_arch}/latest/amazon-cloudwatch-agent.deb" "https://s3.amazonaws.com/amazoncloudwatch-agent/ubuntu/${deb_arch}/latest/amazon-cloudwatch-agent.deb.sig"',
         "gpg --recv-key --keyserver keyserver.ubuntu.com D58167303B789C72",
         "gpg --verify /tmp/amazon-cloudwatch-agent.deb.sig",
         "dpkg -i /tmp/amazon-cloudwatch-agent.deb || DEBIAN_FRONTEND=noninteractive apt-get install -f --yes --no-install-recommends",
@@ -176,7 +180,7 @@ def _ubuntu_setup_component(name: str, *, with_docker: bool, packages=None):
         commands.extend(
             [
                 "curl -fsSL https://download.docker.com/linux/ubuntu/gpg | gpg --dearmor -o /usr/share/keyrings/docker-archive-keyring.gpg",
-                "echo \"deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/docker-archive-keyring.gpg] https://download.docker.com/linux/ubuntu $(lsb_release -cs) stable\" > /etc/apt/sources.list.d/docker.list",
+                'echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/docker-archive-keyring.gpg] https://download.docker.com/linux/ubuntu $(lsb_release -cs) stable" > /etc/apt/sources.list.d/docker.list',
                 "apt-get update",
                 "DEBIAN_FRONTEND=noninteractive apt-get install --yes --no-install-recommends docker-ce docker-buildx-plugin docker-ce-cli containerd.io",
                 "mkdir -p /etc/docker",
@@ -242,7 +246,9 @@ def _controller_runtime_component(
         # that is Debian-managed (e.g. anthropic's typing-extensions), which has
         # no RECORD file and aborts the build.
         joined = " ".join(shlex.quote(pkg) for pkg in host_packages)
-        commands.append(f"python3 -m pip install{controller_pip_args} {joined}{pip_args}")
+        commands.append(
+            f"python3 -m pip install{controller_pip_args} {joined}{pip_args}"
+        )
     return {
         "name": name,
         "platform": "Linux",
@@ -354,7 +360,9 @@ exec /usr/local/bin/praktika-controller
         "aggregation_dimensions": [["InstanceId", "Pool"]],
         "metrics_collected": metrics_collected,
     }
-    logs_section = {"logs": {"logs_collected": {"files": {"collect_list": collect_list}}}}
+    logs_section = {
+        "logs": {"logs_collected": {"files": {"collect_list": collect_list}}}
+    }
     # Two variants of the agent config. Logs are always shipped; host metrics are
     # opt-in (CloudWatch custom metrics are billed per metric, and the
     # per-instance dimensions multiply across a churning fleet). The configure
@@ -548,11 +556,11 @@ def _image_test_component(
         # options string, so a successful bake makes these invisible there.
         # `tune2fs -l` lists them literally on the "Default mount options" line.
         'case "$(findmnt -no FSTYPE /)" in '
-        'ext2|ext3|ext4) '
+        "ext2|ext3|ext4) "
         'tune2fs -l "$(findmnt -no SOURCE /)" | grep -i "^Default mount options:" | grep -q journal_data_writeback && '
         'tune2fs -l "$(findmnt -no SOURCE /)" | grep -i "^Default mount options:" | grep -q nobarrier ;; '
         '*) echo "root fs is $(findmnt -no FSTYPE /); fast-mount check skipped" ;; '
-        'esac',
+        "esac",
     ]
     if with_docker:
         commands.extend(

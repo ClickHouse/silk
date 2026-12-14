@@ -3,7 +3,6 @@ from ci.infrastructure import image_builder
 from praktika.infrastructure import Components, ImageBuilder, Storage, VPC
 from praktika.infrastructure.cloud import CloudInfrastructure
 
-
 _PRAKTIKA_PACKAGE_BASE_URL = (
     "https://praktika-artifacts-eu-north-1.s3.amazonaws.com/packages"
 )
