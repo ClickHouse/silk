@@ -3,10 +3,12 @@ from typing import List, Optional
 
 from praktika.result import Result
 
-# clang-format --dry-run --Werror flags each misformatted region with:
-#   <file>:<line>:<col>: warning: code should be clang-formatted [-Wclang-format-violations]
+# clang-format --dry-run flags each misformatted region with:
+#   <file>:<line>:<col>: <severity>: code should be clang-formatted [-Wclang-format-violations]
+# --Werror (what `./bb fmt --check --lang cpp` passes) raises the severity to
+# error:; a bare --dry-run keeps it at warning:. Match both.
 _CLANG_FORMAT_RE = re.compile(
-    r"^(.+?):\d+:\d+: warning: .*\[-Wclang-format-violations\]", re.M
+    r"^(.+?):\d+:\d+: (?:warning|error): .*\[-Wclang-format-violations\]", re.M
 )
 # black --check --diff heads each file's unified diff with "--- <path>\t<mtime>".
 _BLACK_DIFF_RE = re.compile(r"^--- (.+?)\t", re.M)
