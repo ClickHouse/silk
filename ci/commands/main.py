@@ -242,6 +242,12 @@ def _build_parser() -> argparse.ArgumentParser:
     fmt_parser.add_argument(
         "--check", action="store_true", help="check formatting without modifying files"
     )
+    fmt_parser.add_argument(
+        "--lang",
+        choices=("all", "cpp", "python"),
+        default="all",
+        help="restrict to one formatter (clang-format or black); default all",
+    )
 
     sub.add_parser("lint", help="type-check the Python sources with mypy")
 
@@ -424,7 +430,7 @@ def _run_command(args: argparse.Namespace, extra: list[str], preset: str) -> Non
         cmd_clean()
     elif args.command == "fmt":
         _check_no_extra(extra)
-        cmd_fmt(args.check)
+        cmd_fmt(args.check, args.lang)
     elif args.command == "lint":
         _check_no_extra(extra)
         cmd_lint()

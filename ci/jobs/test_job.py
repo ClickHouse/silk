@@ -25,8 +25,9 @@ _COMPONENTS = {
 
 
 def _get_commands(build):
-    """The (step name, shell command, needed) triples the variant runs, in order; a failed needed step leaves nothing
-    for the steps after it to run.
+    """The (step name, shell command, needed, info_extractor) tuples the variant runs, in order; a failed needed step
+    leaves nothing for the steps after it to run. The info_extractor condenses a failed step's output into the result,
+    or None for the generic head+tail trim.
     """
     bb = f"./bb {_BUILD_FLAGS[build]}"
     components = _COMPONENTS[build]
@@ -34,22 +35,24 @@ def _get_commands(build):
 
     if components:
         flags = " ".join(f"--build-{component}" for component in components)
-        commands.append(("Configure", f"{bb} configure {flags}", True))
+        commands.append(("Configure", f"{bb} configure {flags}", True, None))
 
-    commands.append(("Build", f"{bb} build", True))
-    commands.append(("Test", f"{bb} test", False))
-    commands.append(("Bench", f"{bb} bench", False))
+    commands.append(("Build", f"{bb} build", True, Result.cpp_build_info_extractor))
+    commands.append(("Test", f"{bb} test", False, None))
+    commands.append(("Bench", f"{bb} bench", False, None))
     # http-perf is built only with Poco.
     perf_targets = "file net http" if "poco" in components else "file net"
-    commands.append(("Perf", f"{bb} perf {perf_targets}", False))
+    commands.append(("Perf", f"{bb} perf {perf_targets}", False, None))
     return commands
 
 
 def main():
     build = sys.argv[1]
     results = []
-    for name, command, needed in _get_commands(build):
-        result = Result.from_commands_run(name=name, command=[command])
+    for name, command, needed, info_extractor in _get_commands(build):
+        result = Result.from_commands_run(
+            name=name, command=[command], info_extractor=info_extractor
+        )
         results.append(result)
         if needed and not result.is_ok():
             break
