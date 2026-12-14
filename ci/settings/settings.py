@@ -1,16 +1,16 @@
 class RunnerLabels:
-    SMALL_ARM = "arm-small"
-    SMALL_AMD = "amd-small"
-    MEDIUM_ARM = "arm-medium"
-    MEDIUM_AMD = "amd-medium"
-    SMALL_ARM_BEDROCK = "arm-small-bedrock"
+    ARM_2CPU_4G = "arm_2cpu_4g"
+    AMD_2CPU_4G = "amd_2cpu_4g"
+    ARM_16CPU_32G = "arm_16cpu_32g"
+    AMD_16CPU_32G = "amd_16cpu_32g"
+    ARM_2CPU_4G_BEDROCK = "arm_2cpu_4g_bedrock"
 
 
 PROJECT_NAME = "silk"
 PROJECT_SLUG = "silk"
 MAIN_BRANCH = "main"
 
-CI_CONFIG_RUNS_ON = [RunnerLabels.SMALL_ARM]
+CI_CONFIG_RUNS_ON = [RunnerLabels.ARM_2CPU_4G]
 
 AWS_REGION = "eu-north-1"
 AWS_ACCOUNT_ID = "420943511422"
@@ -28,4 +28,4 @@ S3_BUCKET_TO_HTTP_ENDPOINT = {
 USE_CUSTOM_GH_AUTH = True
 GH_AUTH_LAMBDA_NAME = f"{PROJECT_SLUG}-gh-token"
 GH_AUTH_LAMBDA_REGION = AWS_REGION
-PRAKTIKA_BASE_VENV = "praktika-runtime-0.1.2"
+PRAKTIKA_BASE_VENV = "praktika-runtime"
