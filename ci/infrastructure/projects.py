@@ -265,6 +265,9 @@ PROJECTS = [
                 size=0,
                 max_size=50,
                 volume_size_gb=100,
+                # Keep one warm runner so the Config Workflow job, which gates
+                # every pipeline, does not wait on a cold scale-up.
+                capacity_reserve=1,
                 image_builder=_IMAGE_BUILDERS_BY_NAME["ci-arm64-image"],
                 allowed_ssm_parameters=[],
                 user_data=_praktika_launch_user_data(),
