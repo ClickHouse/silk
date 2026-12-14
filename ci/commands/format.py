@@ -35,7 +35,7 @@ def _find_clang_format() -> str:
     sys.exit(1)
 
 
-def cmd_fmt(check: bool = False) -> None:
+def _fmt_cpp(check: bool) -> None:
     sources = glob.glob(os.path.join(ROOT, "src/**/*.[ch]"), recursive=True)
     sources += glob.glob(os.path.join(ROOT, "src/**/*.cpp"), recursive=True)
     sources += glob.glob(os.path.join(ROOT, "include/**/*.h"), recursive=True)
@@ -43,10 +43,12 @@ def cmd_fmt(check: bool = False) -> None:
     args += ["--dry-run", "--Werror"] if check else ["-i"]
     run(*args, *sources)
 
+
+def _fmt_python(check: bool) -> None:
     # ci/tmp is praktika's work directory, not source.
     work_dir = os.path.join(ROOT, "ci/tmp/")
-    python_sources = [os.path.join(ROOT, "bb")]
-    python_sources += [
+    sources = [os.path.join(ROOT, "bb")]
+    sources += [
         path
         for path in glob.glob(os.path.join(ROOT, "ci/**/*.py"), recursive=True)
         if not path.startswith(work_dir)
@@ -54,4 +56,11 @@ def cmd_fmt(check: bool = False) -> None:
     args = ["black", "--quiet"]
     if check:
         args += ["--check", "--diff"]
-    run(*args, *python_sources)
+    run(*args, *sources)
+
+
+def cmd_fmt(check: bool = False, lang: str = "all") -> None:
+    if lang in ("all", "cpp"):
+        _fmt_cpp(check)
+    if lang in ("all", "python"):
+        _fmt_python(check)

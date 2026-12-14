@@ -2,7 +2,6 @@ import subprocess
 
 from praktika.info import Info
 
-
 COMMON_SUBMODULES = [
     "contrib/benchmark",
     "contrib/bpftool",

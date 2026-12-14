@@ -43,6 +43,6 @@ jobs:
             --data "$BODY"
       - name: Report link
         run: |
-          URL='https://silk-artifacts-eu-north-1.s3.amazonaws.com/praktika.html?REF=${{ github.ref_name }}&sha=${{ github.sha }}&name_0=Nightly'
+          URL='https://silk-artifacts-eu-north-1.s3.amazonaws.com/report.html?REF=${{ github.ref_name }}&sha=${{ github.sha }}&name_0=Nightly'
           echo "::notice title=Praktika report::$URL"
           echo "[Praktika report]($URL)" >> "$GITHUB_STEP_SUMMARY"
