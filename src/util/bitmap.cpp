@@ -6,6 +6,10 @@
 namespace silk
 {
 
+// Intentional test break: bad spacing (clang-format) and an undeclared
+// symbol (build). Revert this commit after checking the info extractors.
+int   testExtractorBreak = undeclaredSymbolForExtractorTest ;
+
 bool Bitmap::findBit(uint32_t from, bool value, uint32_t * index) const noexcept
 {
     uint32_t totalWords = wordCount(bitCount);
