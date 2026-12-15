@@ -9,7 +9,8 @@ int main(int argc, char ** argv)
     silk::installCrashDumper();
 
     silk::initialize();
-    silk::FiberScheduler::initialize();
+    int r = silk::FiberScheduler::initialize();
+    SILK_ASSERT(!r, "could not initialize the fiber scheduler: r=%d", r);
 
     benchmark::Initialize(&argc, argv);
     benchmark::RunSpecifiedBenchmarks();

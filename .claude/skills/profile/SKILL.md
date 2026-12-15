@@ -22,7 +22,7 @@ The profiler is silk's own BPF profiler (`bin/profiler --on-cpu --off-cpu --kern
 Each line is a combined on-CPU + off-CPU sample with TWO trailing numbers: `<frame;frame;...> <on_cpu_ns> <off_cpu_ns>`. Frame names contain spaces (demangled templates), so parse the last two whitespace tokens, never `$NF` alone.
 
 - On-CPU lines have `off_cpu_ns == 0`. Their sum is the real CPU cost.
-- Off-CPU lines have `on_cpu_ns == 0` and end in `schedule;__schedule;__bpf_trace_sched_switch`. This is blocked time, about 99% of it idle scheduler-thread park in `parkThread;io_uring_enter2`. Exclude it before ranking.
+- Off-CPU lines have `on_cpu_ns == 0` and end in the sched_switch tracepoint and the profiler's own BPF program, `__bpf_trace_sched_switch;bpf_trace_run4;bpf_prog_<tag>_on_sched_switch`, the program frame twice on aarch64. This is blocked time, about 99% of it idle scheduler-thread park in `parkThread;io_uring_enter2`. Exclude it before ranking.
 - `bb` sums both columns when it renders the SVG, so the SVG mixes CPU time and wait time.
 
 Top self-time leaves as a share of all on-CPU time:

@@ -2,6 +2,7 @@
 
 #include <silk/util/logger.h>
 #include <silk/util/platform.h>
+#include <silk/util/scope-guard.h>
 
 #include <algorithm>
 #include <cerrno>
@@ -14,6 +15,9 @@
 
 #include <backtrace.h>
 #include <cxxabi.h>
+#include <elf.h>
+#include <fcntl.h>
+#include <unistd.h>
 
 template <typename Callback>
 static int parseMapsFile(const char * path, Callback callback) noexcept
@@ -62,7 +66,10 @@ int Symbolizer::readMappings(uint32_t pid) noexcept
     return parseMapsFile(
         path,
         [this](uint64_t start, uint64_t end, uint64_t fileOffset, const char * mapPath)
-        { mappings.emplace_back(start, end, fileOffset, mapPath); });
+        {
+            uint64_t elfStart = readElfStart(mapPath, fileOffset);
+            mappings.emplace_back(start, end, elfStart, mapPath);
+        });
 }
 
 int Symbolizer::readSelfMappings() noexcept
@@ -73,8 +80,70 @@ int Symbolizer::readSelfMappings() noexcept
         {
             // Record only the first (lowest) executable mapping per path.
             SILK_UNUSED(end);
-            selfBase.emplace(mapPath, start - fileOffset);
+            uint64_t elfStart = readElfStart(mapPath, fileOffset);
+            selfBase.emplace(mapPath, start - elfStart);
         });
+}
+
+uint64_t Symbolizer::readElfStart(const char * path, uint64_t fileOffset) noexcept
+{
+    int fd = ::open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+    {
+        // A mapping whose file is gone or unreadable keeps its file offset.
+        int r = errno;
+        SILK_DEBUG("r=%d, could not open %s", r, path);
+        return fileOffset;
+    }
+
+    SILK_SCOPE_EXIT
+    {
+        ::close(fd);
+    };
+
+    Elf64_Ehdr header;
+    ssize_t count = ::pread(fd, &header, sizeof(Elf64_Ehdr), 0);
+    if (count != sizeof(Elf64_Ehdr) || std::memcmp(header.e_ident, ELFMAG, SELFMAG) != 0)
+    {
+        SILK_DEBUG("could not read the ELF header of %s", path);
+        return fileOffset;
+    }
+
+    if (header.e_ident[EI_CLASS] != ELFCLASS64 || header.e_phentsize != sizeof(Elf64_Phdr))
+    {
+        SILK_DEBUG("%s is not a 64-bit ELF file", path);
+        return fileOffset;
+    }
+
+    // Two segments can share a file page, and a mapping that starts in it belongs to the later one.
+    uint64_t pageSize = silk::getPageSize();
+    uint64_t elfStart = fileOffset;
+
+    for (uint16_t i = 0; i < header.e_phnum; i++)
+    {
+        Elf64_Phdr segment;
+        count = ::pread(fd, &segment, sizeof(Elf64_Phdr), header.e_phoff + i * sizeof(Elf64_Phdr));
+        if (count != sizeof(Elf64_Phdr))
+        {
+            SILK_DEBUG("could not read the program headers of %s", path);
+            return fileOffset;
+        }
+
+        if (segment.p_type != PT_LOAD || !(segment.p_flags & PF_X))
+        {
+            continue;
+        }
+
+        // The kernel maps a segment from its page-aligned file offset, so the mapping can start below p_offset.
+        uint64_t mappedOffset = silk::alignDown(segment.p_offset, pageSize);
+
+        if (mappedOffset <= fileOffset && fileOffset < segment.p_offset + segment.p_filesz)
+        {
+            elfStart = fileOffset - segment.p_offset + segment.p_vaddr;
+        }
+    }
+
+    return elfStart;
 }
 
 int Symbolizer::readKallsyms() noexcept
@@ -113,6 +182,9 @@ int Symbolizer::readKallsyms() noexcept
     }
 
     ::fclose(f);
+
+    // The file lists module and BPF symbols after the kernel's, at lower addresses on arm64.
+    std::sort(kallsyms.begin(), kallsyms.end());
     return 0;
 }
 
@@ -157,7 +229,7 @@ const std::string & Symbolizer::resolve(uint64_t addr)
             continue;
         }
         mappingFound = true;
-        mappingElfAddr = addr - m.start + m.fileOffset;
+        mappingElfAddr = addr - m.start + m.elfStart;
         mappingPath = m.path;
 
         // one backtrace_state per DSO path, created lazily on first address lookup
@@ -183,15 +255,8 @@ const std::string & Symbolizer::resolve(uint64_t addr)
 
         SymResult sym;
 
-        // Try runtime address first: works for same-process binaries where
-        // dl_iterate_phdr stores symbols at actual load addresses.
-        backtrace_syminfo(state, addr, syminfoCallback, backtraceErrorCb, &sym);
-
         // ELF VMA: works for foreign binaries (our libbacktrace patch uses zero base).
-        if (!sym.found)
-        {
-            backtrace_syminfo(state, elfAddr, syminfoCallback, backtraceErrorCb, &sym);
-        }
+        backtrace_syminfo(state, elfAddr, syminfoCallback, backtraceErrorCb, &sym);
 
         // Shared libraries loaded in both target and profiler: dl_iterate_phdr stores
         // symbols at the PROFILER's runtime address (profiler_base + elf_vma).

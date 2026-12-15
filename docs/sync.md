@@ -18,6 +18,7 @@ FiberMultiLock      -- keyed lock; per-key FIFO mutual exclusion
 FiberSequencer      -- monotone counter with ordered, cancellable waiters
   FiberEvent        -- manual-reset event (built on FiberSequencer)
   FairFiberMutex    -- fair (FIFO) mutex (built on FiberSequencer)
+  FiberSemaphore    -- fair (FIFO) counting semaphore (built on FiberSequencer)
 ```
 
 `FiberFuture` is the leaf; every other primitive either uses the scheduler's waiter table directly or builds on `FiberSequencer`.
@@ -110,6 +111,8 @@ mutex.lock_shared();   /* shared */       mutex.unlock_shared();
 
 **suspendCallback race** -- after enqueuing, the waiter re-reads its matching bit (`hasExclusiveWaiters` for an exclusive waiter, `hasSharedWaiters` for a shared one). If false, the previous releasing fiber already called `releaseWaiters` but missed us (we were not yet in the waiter table); we self-release. The woken fibers retry their helper and either acquire or re-arm the matching bit, and the next release delivers them properly.
 
+**TSan** -- `lock`, `try_lock`, `unlock` and their shared counterparts carry `__tsan_mutex_pre_lock` / `__tsan_mutex_post_lock` / `__tsan_mutex_pre_unlock` / `__tsan_mutex_post_unlock` annotations, so ThreadSanitizer reports lock-order inversions and misuse for `FiberMutex` as it does for `pthread_mutex_t`. Under TSan the destructor issues `__tsan_mutex_destroy`, as `pthread_mutex_destroy` does, so a mutex re-created at the same address starts with fresh TSan state; otherwise the destructor is trivial.
+
 ---
 
 ## FiberCondVar
@@ -178,6 +181,7 @@ future.wait();             // or seq.wait(token) for blocking shorthand
 future.cancel();           // cancel a pending wait (sets future with ECANCELED)
 // producer
 seq.increment();           // counter++, wakes all newly satisfied futures
+seq.increment(count);      // counter += count
 seq.advance(value);        // CAS counter to value if value > current
 seq.cancelWaiters();       // wake every unreached waiter with ECANCELED, keep running
 seq.stop();                // wake them and refuse every later unreached wait
@@ -246,3 +250,22 @@ mutex.lock(&future);  // takes a ticket, returns immediately; caller waits on fu
 **Implementation** -- `nextTicket` is the issue counter; the sequencer counter is the serve counter. `lock()` does `fetch_add(1)` on `nextTicket` to claim a ticket, then calls `sequencer.wait(ticket)` to block until that ticket is served. `unlock()` calls `sequencer.increment()`, which advances the serve counter by one and wakes the next waiter in token order.
 
 The async `lock(Future*)` variant is useful when the caller needs to signal readiness after taking a ticket but before actually blocking -- for example, to post a message to another fiber confirming the lock request is queued.
+
+---
+
+## FiberSemaphore
+
+Fair (FIFO) counting semaphore over units, built on `FiberSequencer` as `FairFiberMutex` is. An acquire takes its units once the releases cover them, in the order the acquires claimed theirs, so a large acquire is never overtaken by later small ones.
+
+```cpp
+FiberSemaphore semaphore(budget);
+semaphore.acquire(count);             // claims count units, waits until they are free
+semaphore.release(count);             // gives count units back, never parks
+
+FiberSemaphore::Future future;
+semaphore.acquire(count, &future);    // claims count units, returns at once; caller waits on future
+```
+
+**Implementation** -- `issued` is the claim counter and the sequencer counter is the serve counter, which starts at the semaphore's count. `acquire(count)` does `fetch_add(count)` on `issued` to claim a ticket at the new total, then waits until the sequencer reaches it. `release(count)` calls `increment(count)`, which advances the serve counter by `count` and wakes every acquire it now covers, in ticket order.
+
+**Contract** -- an acquire claims at most the semaphore's own count, since a larger claim can never be covered. Every claimed unit goes back through `release` exactly once: a cancelled acquire, or one that `stop` ends with `ECANCELED`, still holds its place in the ticket order, so its caller releases its units as one that was served does, and the acquires behind it go on. `release` never parks, so a completion callback may call it.

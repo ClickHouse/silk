@@ -7,13 +7,15 @@ Find the failing job first (the check-ci skill), then reproduce it here from a b
 
 ## Build the same thing CI ran
 
-`./bb -b <debug|release> -s <address|thread|undefined|memory> test -R <regex>`, with `-b` and `-s` as separate flags. Reproduce a timing-dependent failure on `release`: debug timing hides the race. `bb test` and `bb bench` forward unknown flags to ctest, so any ctest option works (`--repeat until-fail:100`, `--output-on-failure`); use the built-in option when `bb` has one (`--timeout`, `--coverage`). `--gtest_filter` never works, because test binaries are never run directly. `-N` lists the matching tests without running them.
+`./bb -b <debug|release> -s <address|thread|undefined|memory> test -R <regex>`, with `-b` and `-s` as separate flags. Reproduce a timing-dependent failure on `release`: debug timing hides the race. `bb test` forwards unknown flags to ctest, so any ctest option works (`--rerun-failed`, `--output-on-failure`), and `bb bench` forwards them to the benchmark binaries; use the built-in option when `bb` has one (`--timeout`; `bb test` also has `--coverage`, `--repeat` and `-E`). `--gtest_filter` never works, because test binaries are never run directly. `-N` lists the matching tests without running them.
 
 ## Where the evidence is
 
 - The captured test output: `build/<preset>/Testing/Temporary/LastTest.log`. The next run overwrites it, so read it first.
 - An assertion (`SILK_ASSERT`, `SILK_FAIL`) prints the condition, file, line, message and a libbacktrace-symbolized stack trace into that output.
-- A hang produces a crash dump. Every test directory sets ctest's `TIMEOUT_SIGNAL_NAME SIGQUIT` with a 60 s grace period, and every test main and perf tool calls `silk::installCrashDumper`. On SIGQUIT or a crash signal a pre-forked dumper attaches gdb (`src/gdb/crash-dumper.py` with `fiber.py`, installed next to the binary) and writes the dump to the process's stderr; the process then cores (crash) or exits 124 (hang).
+- A hang produces a crash dump. Every test directory sets ctest's `TIMEOUT_SIGNAL_NAME SIGQUIT` with a 60 s grace period, and every test main and perf tool calls `silk::installCrashDumper`. On SIGQUIT or a crash signal a pre-forked dumper attaches gdb (`src/gdb/crash-dumper.py` with `fiber.py`, installed next to the binary) and writes the dump to the process's stderr; the process then cores (crash) or exits 124 (hang). The dump is between a `BEGIN` and an `END` line; the dumper kills a gdb that takes longer than `SILK_CRASH_DUMP_TIMEOUT_SECONDS` (300 s by default).
+- A core without kernel setup: start the run with `SILK_CRASH_CORE_DIR=<directory>` in the environment (`mkdir -p build/tmp/cores`, then `SILK_CRASH_CORE_DIR=$PWD/build/tmp/cores ./bb test -R <regex>`). gdb then writes `core.<pid>` into that directory after the dump. It needs no root, no `ulimit -c` and no `core_pattern` change. Read the core with `gdb <binary> <core>`. Not for an ASan, MSan or TSan build: gdb writes the terabytes of shadow memory and does not finish.
+- Crashes on two threads at the same time give one complete dump: the first thread owns the dump and the other thread waits in `CrashDumper::handleSignal` / `pause`, which shows in the OS-thread part.
 
 To self-dump a wedged run outside ctest: `timeout --signal=SIGQUIT <seconds> ./bb ...`.
 

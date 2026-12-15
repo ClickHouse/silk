@@ -308,7 +308,8 @@ static void runClient(int argc, char ** argv)
     if (!cfg.useThreads)
     {
         silk::FiberScheduler::Options options{.enableProfiler = cfg.printCounters};
-        silk::FiberScheduler::initialize(&options);
+        int r = silk::FiberScheduler::initialize(&options);
+        SILK_ASSERT(!r, "could not initialize the fiber scheduler: r=%d", r);
     }
 
     SILK_INFO(
@@ -660,7 +661,8 @@ static void runServer(int argc, char ** argv)
     if (!cfg.useThreads)
     {
         silk::FiberScheduler::Options options{.enableProfiler = cfg.printCounters};
-        silk::FiberScheduler::initialize(&options);
+        int r = silk::FiberScheduler::initialize(&options);
+        SILK_ASSERT(!r, "could not initialize the fiber scheduler: r=%d", r);
     }
 
     Poco::Net::HTTPServerParams::Ptr params = new Poco::Net::HTTPServerParams();

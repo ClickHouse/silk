@@ -1,8 +1,17 @@
 #include <profiler/symbolizer.h>
 
+#include <silk/util/scope-guard.h>
+
 #include <gtest/gtest.h>
 
+#include <cinttypes>
+#include <cstdint>
+#include <cstdio>
+
+#include <fcntl.h>
 #include <unistd.h>
+
+#include <sys/wait.h>
 
 // Non-static so the symbol is exported to .dynsym, which backtrace_syminfo
 // reads on all platforms and build configurations (including coverage).
@@ -35,6 +44,57 @@ TEST(Symbolizer, ResolveKnownFunction)
     const std::string & name = sym.resolve(addr);
 
     EXPECT_NE(name.find("knownFunction"), std::string::npos);
+}
+
+TEST(Symbolizer, ResolveFunctionOfAnotherProcess)
+{
+    int toTarget[2];
+    int r = ::pipe2(toTarget, O_CLOEXEC);
+    ASSERT_EQ(r, 0);
+
+    int fromTarget[2];
+    r = ::pipe2(fromTarget, O_CLOEXEC);
+    ASSERT_EQ(r, 0);
+
+    pid_t pid = ::fork();
+    ASSERT_GE(pid, 0);
+
+    if (pid == 0)
+    {
+        ::dup2(toTarget[0], STDIN_FILENO);
+        ::dup2(fromTarget[1], STDOUT_FILENO);
+        ::execl(SYMBOLIZER_TEST_TARGET, SYMBOLIZER_TEST_TARGET, nullptr);
+        ::_exit(127);
+    }
+
+    // Closing its stdin ends the target, so every exit of the test reaps it.
+    SILK_SCOPE_EXIT
+    {
+        ::close(toTarget[1]);
+        ::waitpid(pid, nullptr, 0);
+    };
+
+    ::close(toTarget[0]);
+    ::close(fromTarget[1]);
+
+    FILE * output = ::fdopen(fromTarget[0], "r");
+    ASSERT_NE(output, nullptr);
+
+    uintptr_t address;
+    int count = std::fscanf(output, "%" SCNxPTR, &address);
+    std::fclose(output);
+    ASSERT_EQ(count, 1);
+
+    // The target's text lies far above its file offset, so a file-offset lookup misses targetFunction.
+    Symbolizer sym;
+    r = sym.readSelfMappings();
+    ASSERT_EQ(r, 0);
+
+    r = sym.readMappings(pid);
+    ASSERT_EQ(r, 0);
+
+    const std::string & name = sym.resolve(address);
+    ASSERT_NE(name.find("targetFunction"), std::string::npos);
 }
 
 TEST(Symbolizer, ResolveUnmappedAddressReturnsHex)

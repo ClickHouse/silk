@@ -130,6 +130,24 @@ def _dump_state():
             print("crash-dumper: %s failed: %s" % (command, error))
 
 
+# SILK_CRASH_CORE_DIR set: write a core of the process there after the dumps, with no kernel core setup. The core
+# comes last because a large core can take longer than the harness waits, and the text dumps must survive that: the
+# flush sends them out of the gdb buffer before the core write starts.
+def _write_core():
+    core_dir = os.environ.get("SILK_CRASH_CORE_DIR")
+    if not core_dir:
+        return
+
+    path = os.path.join(core_dir, "core.%d" % gdb.selected_inferior().pid)
+    print("crash-dumper: writing core to %s" % path)
+    gdb.flush()
+    try:
+        gdb.execute("generate-core-file " + path)
+    except gdb.error as error:
+        print("crash-dumper: could not write core: %s" % error)
+
+
 _dump_threads()
 _dump_fibers()
 _dump_state()
+_write_core()

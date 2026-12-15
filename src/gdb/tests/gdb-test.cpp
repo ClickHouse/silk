@@ -125,11 +125,12 @@ __attribute__((noinline, used)) static void gdb_ready()
 int main()
 {
     silk::initialize();
-    silk::FiberScheduler::initialize();
+    int r = silk::FiberScheduler::initialize();
+    SILK_ASSERT(!r, "could not initialize the fiber scheduler: r=%d", r);
 
     // Spinner stays RUNNING on a CPU.
     silk::FiberFuture spinner;
-    int r = silk::FiberScheduler::run(SpinnerParams::fiberMain, SpinnerParams{}, &spinner);
+    r = silk::FiberScheduler::run(SpinnerParams::fiberMain, SpinnerParams{}, &spinner);
     SILK_ASSERT(!r);
 
     // Holder acquires the mutex and suspends on g_release.

@@ -28,6 +28,8 @@ Within the active set, load concentrates on a processor prefix sized to demand -
 - A sleep tree (`SleepTree`) ordered by TSC deadline
 - A sleep inbox and cancel inbox (`LockFreeStack`) for lock-free handoff
 
+**Ring creation can fail.** Each scheduler thread creates its eventfd and its ring on its own CPU. Without `CAP_IPC_LOCK` the kernel charges the ring memory against `RLIMIT_MEMLOCK`, and this limit covers all processes of the user together, so on a host with many CPUs `io_uring_setup` can fail with `ENOMEM`. The eventfd and the ring each use a file descriptor, so they fail with `EMFILE` when the process is at `RLIMIT_NOFILE`. `initialize` then waits until every scheduler thread has finished its initialization, stops the threads through `destroy`, and returns the errno of the first CPU that failed. The scheduler is then not initialized, and the caller can call `initialize` again, for example with a smaller `ioUringQueueSize` or `cpuMask`. The kernel releases the memory of a closed ring asynchronously, so a retry immediately after an `ENOMEM` failure can also fail with `ENOMEM`.
+
 Each iteration always runs both `handleReadyQueue` and `runServiceLoop`, regardless of whether the first found work. Any work resets the idle counters and immediately continues the loop.
 
 If the own CPU has nothing to do, `runStealLoop` is attempted next. If all three produce nothing, the thread enters the spin/sleep phase.

@@ -1,6 +1,7 @@
 import glob
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -12,23 +13,32 @@ _CLANG_FORMAT_MAJOR = 21
 
 def _find_clang_format() -> str:
     """The clang-format binary of the required major version, the versioned name first."""
+    rejected: list[str] = []
     for command in (f"clang-format-{_CLANG_FORMAT_MAJOR}", "clang-format"):
         path = shutil.which(command)
         if not path:
             continue
-        result = subprocess.run(
-            [path, "--version"], capture_output=True, text=True, check=False
-        )
+        args = [command, "--version"]
+        log.debug("run command: %s", shlex.join(args))
+        result = subprocess.run(args, capture_output=True, text=True, check=False)
         match = re.search(r"clang-format version (\d+)", result.stdout)
         if match and int(match.group(1)) == _CLANG_FORMAT_MAJOR:
             return path
-    log.error("clang-format %d not found", _CLANG_FORMAT_MAJOR)
+        rejected.append(
+            f"r={result.returncode} {path}: {(result.stdout or result.stderr).strip()}"
+        )
+    log.error(
+        "clang-format %d not found: %s",
+        _CLANG_FORMAT_MAJOR,
+        "; ".join(rejected) or "none on PATH",
+    )
     sys.exit(1)
 
 
 def cmd_fmt(check: bool = False) -> None:
     sources = glob.glob(os.path.join(ROOT, "src/**/*.[ch]"), recursive=True)
     sources += glob.glob(os.path.join(ROOT, "src/**/*.cpp"), recursive=True)
+    sources += glob.glob(os.path.join(ROOT, "include/**/*.h"), recursive=True)
     args = [_find_clang_format()]
     args += ["--dry-run", "--Werror"] if check else ["-i"]
     run(*args, *sources)

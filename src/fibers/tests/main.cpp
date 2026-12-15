@@ -16,9 +16,10 @@ int main(int argc, char ** argv)
 
     silk::initialize();
     silk::FiberScheduler::Options options{.enableProfiler = true};
-    silk::FiberScheduler::initialize(&options);
+    int r = silk::FiberScheduler::initialize(&options);
+    SILK_ASSERT(!r, "could not initialize the fiber scheduler: r=%d", r);
 
-    int r = RUN_ALL_TESTS();
+    r = RUN_ALL_TESTS();
 
     silk::FiberScheduler::destroy();
     silk::destroy();

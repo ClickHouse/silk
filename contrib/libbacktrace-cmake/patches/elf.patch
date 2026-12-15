@@ -10,8 +10,8 @@
 +      /* PIE binary: need to determine the actual load base.
 +	 For the current process own binary, use dl_iterate_phdr to get it.
 +	 For foreign binaries (cross-process profiling), bypass dl_iterate_phdr
-+	 and add with zero base so symbols land at ELF VMA; the caller adjusts
-+	 addresses via addr - map_start + map_file_offset before backtrace_syminfo.  */
++	 and add with zero base so symbols land at ELF VMA; the caller turns
++	 addresses into ELF virtual addresses before backtrace_syminfo.  */
 +      int is_self = 0;
 +      char self_exe[4096];
 +      ssize_t self_len = readlink ("/proc/self/exe", self_exe,
