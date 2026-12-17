@@ -7,7 +7,6 @@ from praktika.info import Info
 from praktika.result import Result
 from praktika.settings import Settings
 
-
 COVERAGE_HTML_ARCHIVE = Path(Settings.INPUT_DIR) / "coverage-html.tar.gz"
 COVERAGE_HTML_DIR = Path(Settings.TEMP_DIR) / "coverage/html_publish"
 

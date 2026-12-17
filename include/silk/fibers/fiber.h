@@ -50,6 +50,22 @@ using FiberParametersDtor = void(void * parameters) noexcept;
 using FiberSwitchCallback = void(Fiber * fiber) noexcept;
 
 /**
+ * Key of a per-fiber value. Every fiber holds one void pointer per key, null until set.
+ */
+using FiberSpecificKey = uint32_t;
+
+/**
+ * Destructor of a per-fiber value. Called with the non-null value that a fiber holds when it finishes.
+ */
+using FiberSpecificDtor = void(void * value) noexcept;
+
+/**
+ * Number of keys of per-fiber values.
+ */
+static constexpr uint32_t FIBER_SPECIFIC_KEY_COUNT = 8;
+static constexpr uint64_t FIBER_SPECIFIC_OFFSET = 304;
+
+/**
  * Memory mapping callback.  Called when silk maps or unmaps memory outside the C++ heap.
  */
 using MemoryMapCallback = void(void * ptr, size_t size) noexcept;
@@ -303,6 +319,33 @@ public:
      * Return a pointer to fiber parameters block.
      */
     static void * getFiberParameters(Fiber * fiber) noexcept { return reinterpret_cast<uint8_t *>(fiber) + FIBER_PARAMETERS_OFFSET; }
+
+    /**
+     * Create a key of a per-fiber value. The key is valid for the process lifetime. Aborts if all
+     * FIBER_SPECIFIC_KEY_COUNT keys are in use.
+     *
+     * @param destructor  Called with the non-null value that a fiber holds when it finishes, after the
+     *                    last fiberSuspend of the fiber and before its result is delivered. For the fiber
+     *                    of a non-fiber thread, called when the thread exits. Must not call
+     *                    setFiberSpecific. May be null.
+     * @return            The key.
+     */
+    static FiberSpecificKey createFiberSpecificKey(FiberSpecificDtor * destructor) noexcept;
+
+    /**
+     * Return the value that fiber holds for key, null until setFiberSpecific sets one.
+     * Call only from fiber itself or from its fiber switch callbacks.
+     */
+    static void * getFiberSpecific(Fiber * fiber, FiberSpecificKey key) noexcept
+    {
+        return reinterpret_cast<void **>(reinterpret_cast<uint8_t *>(fiber) + FIBER_SPECIFIC_OFFSET)[key];
+    }
+
+    /**
+     * Set the value that fiber holds for key. The destructor of key does not run for the value it replaces.
+     * Call only from fiber itself or from its fiber switch callbacks.
+     */
+    static void setFiberSpecific(Fiber * fiber, FiberSpecificKey key, void * value) noexcept;
 
     /**
      * Resume a suspended fiber.
@@ -772,6 +815,7 @@ private:
         uint8_t category,
         FiberFuture * future) noexcept;
     static void freeFiber(Fiber * fiber) noexcept;
+    static void destroyFiberSpecific(Fiber * fiber) noexcept;
     static ProcessorState * enqueueReady(ProcessorState * processor, Fiber * fiber) noexcept;
     static void yieldSuspendCallback(Fiber * fiber, void * context) noexcept;
     static void enterThreadModeSuspendCallback(Fiber * fiber, void * context) noexcept;
@@ -808,6 +852,8 @@ private:
 
     static Options options;
     static SchedulerState * scheduler;
+    static std::atomic<uint32_t> fiberSpecificKeyCount;
+    static FiberSpecificDtor * fiberSpecificDtors[FIBER_SPECIFIC_KEY_COUNT];
 };
 
 } // namespace silk
