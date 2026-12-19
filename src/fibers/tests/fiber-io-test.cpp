@@ -1,7 +1,9 @@
 #include <silk/fibers/fiber.h>
+#include <silk/util/platform.h>
 
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <cerrno>
 #include <cstdint>
 #include <cstdlib>
@@ -11,6 +13,7 @@
 
 #include <fcntl.h>
 #include <poll.h>
+#include <sched.h>
 #include <unistd.h>
 
 #include <arpa/inet.h>
@@ -785,6 +788,92 @@ TEST(FiberIo, spliceLargeLength)
     ::close(source[1]);
     ::close(pipeFds[0]);
     ::close(pipeFds[1]);
+}
+
+// A fiber that never yields holds its processor, so only a thief that claims the service loop of that
+// processor can complete an IO on its ring. The profiler is on, so the single-producer assert in
+// Profiler::enqueue checks the events that the thief records.
+TEST(FiberIo, thiefCompletesIoOfBlockedProcessor)
+{
+    if (getAvailableProcessorCount() < 2)
+    {
+        GTEST_SKIP() << "requires at least 2 CPUs";
+    }
+
+    struct BlockerParams
+    {
+        std::atomic<bool> * started;
+        std::atomic<bool> * stop;
+        std::atomic<uint16_t> * cpu;
+
+        static int fiberMain(BlockerParams * params) noexcept
+        {
+            params->cpu->store(getCurrentProcessor(), std::memory_order_release);
+            params->started->store(true, std::memory_order_release);
+            while (!params->stop->load(std::memory_order_relaxed))
+            {
+                cpuPause();
+            }
+            return 0;
+        }
+    };
+
+    int fds[2];
+    int r = ::pipe(fds);
+    ASSERT_EQ(r, 0);
+
+    std::atomic<bool> started{false};
+    std::atomic<bool> stop{false};
+    std::atomic<uint16_t> blockerCpu{kInvalidProcessorNumber};
+    FiberFuture blocker;
+    r = FiberScheduler::run(BlockerParams::fiberMain, {&started, &stop, &blockerCpu}, &blocker);
+    ASSERT_EQ(r, 0);
+
+    while (!started.load(std::memory_order_acquire))
+    {
+        cpuPause();
+    }
+
+    // Submit the read from the CPU of the blocker, so that it goes into the ring of the blocked processor.
+    cpu_set_t savedMask;
+    r = ::sched_getaffinity(0, sizeof(cpu_set_t), &savedMask);
+    ASSERT_EQ(r, 0);
+
+    uint16_t cpu = blockerCpu.load(std::memory_order_acquire);
+    cpu_set_t blockerMask;
+    CPU_ZERO(&blockerMask);
+    CPU_SET(cpu, &blockerMask);
+    r = ::sched_setaffinity(0, sizeof(cpu_set_t), &blockerMask);
+    ASSERT_EQ(r, 0);
+
+    while (getCurrentProcessor() != cpu)
+    {
+        cpuPause();
+    }
+
+    char buffer = 0;
+    iovec readIov{&buffer, sizeof(buffer)};
+    uint64_t bytesRead = 0;
+    FiberScheduler::IoFuture readFuture;
+    FiberScheduler::read(fds[0], &readIov, 1, 0, &bytesRead, &readFuture);
+
+    r = ::sched_setaffinity(0, sizeof(cpu_set_t), &savedMask);
+    ASSERT_EQ(r, 0);
+
+    const char message = 'x';
+    ssize_t bytesWritten = ::write(fds[1], &message, sizeof(message));
+    ASSERT_EQ(bytesWritten, 1);
+
+    int readResult = readFuture.wait();
+    stop.store(true, std::memory_order_release);
+    blocker.wait();
+
+    ASSERT_EQ(readResult, 0);
+    ASSERT_EQ(bytesRead, 1u);
+    ASSERT_EQ(buffer, message);
+
+    ::close(fds[0]);
+    ::close(fds[1]);
 }
 
 } // namespace silk

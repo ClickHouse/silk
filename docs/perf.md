@@ -213,7 +213,7 @@ At 10,000 concurrent requests (100 jobs x iodepth 100) throughput is close (~45-
 
 ## Latency profiler
 
-Per-CPU profiler (opted in via `--print-counters`) emits log2 histograms for seven intervals in the fiber/IO lifecycle, listed below in lifetime order. Producer is the per-CPU scheduler thread (sole producer of its SPSC ring); consumer is the same CPU's service loop, drained on every iteration.
+Per-CPU profiler (opted in via `--print-counters`) emits log2 histograms for seven intervals in the fiber/IO lifecycle, listed below in lifetime order. Producer is the per-CPU scheduler thread (sole producer of its SPSC ring): a thief that runs a victim's service loop records into its own ring, and a worker or external thread records nothing, so its `io_uring_submit` calls are missing from `submit_io`. Consumer is the service loop of the ring's CPU, drained on every iteration.
 
 | event | interval |
 |---|---|

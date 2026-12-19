@@ -7,6 +7,8 @@ namespace silk
 
 bool Profiler::enqueue(ProfileEvent event) noexcept
 {
+    SILK_ASSERT_DEBUG(getThreadId() == producerThreadId, "a second thread enqueued into the profiler ring: producer=%d", producerThreadId);
+
     uint64_t write = writeIndex.load(std::memory_order_relaxed);
     uint64_t read = readIndex.load(std::memory_order_acquire);
     if (write - read < RING_CAPACITY)
