@@ -24,8 +24,8 @@ struct TrackedObject
     static inline uint32_t constructed = 0;
     static inline uint32_t destroyed = 0;
 
-    TrackedObject() { ++constructed; }
-    ~TrackedObject() { ++destroyed; }
+    TrackedObject() noexcept { ++constructed; }
+    ~TrackedObject() noexcept { ++destroyed; }
 };
 
 using TrackedPool = MemoryPool<TrackedObject, &TrackedObject::stackEntry>;

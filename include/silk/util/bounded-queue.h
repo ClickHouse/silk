@@ -1,6 +1,7 @@
 #pragma once
 
 #include <silk/util/assert.h>
+#include <silk/util/memory.h>
 #include <silk/util/platform.h>
 
 #include <atomic>
@@ -48,7 +49,9 @@ public:
         SILK_ASSERT(!slots);
         SILK_ASSERT(capacity >= 2 && (capacity & (capacity - 1)) == 0);
         mask = capacity - 1;
-        slots = std::make_unique<Slot[]>(capacity);
+        slots = makeArray<Slot>(capacity);
+        SILK_ASSERT(slots, "could not allocate the queue slots");
+
         for (uint64_t i = 0; i < capacity; ++i)
         {
             slots[i].sequence.store(i, std::memory_order_relaxed);

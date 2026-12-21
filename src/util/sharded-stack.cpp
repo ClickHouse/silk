@@ -1,6 +1,7 @@
 #include <silk/util/sharded-stack.h>
 
 #include <silk/util/assert.h>
+#include <silk/util/memory.h>
 #include <silk/util/sanitizers.h>
 
 #include <new>
@@ -13,8 +14,10 @@ namespace silk
 ShardedStackBase::ShardedStackBase(uint32_t batchSize) noexcept
     : batchSize(batchSize)
     , processorCount(getProcessorCount())
-    , processorState(std::make_unique<ProcessorState[]>(processorCount))
+    , processorState(makeArray<ProcessorState>(processorCount))
 {
+    SILK_ASSERT(processorState, "could not allocate the per-CPU stacks");
+
     for (uint32_t i = 0; i < processorCount; ++i)
     {
         FreeList * freeList = acquireFreeList();

@@ -53,7 +53,7 @@ void FiberMutex::lockSlow(State currentState, uint64_t * waitCycles) noexcept
             bool ownerRunning = owner && FiberScheduler::isFiberRunning(owner);
             if (ownerRunning)
             {
-                spinWait([this] { return !state.load(std::memory_order_relaxed); }, SPIN_COUNT);
+                spinWait([this]() noexcept { return !state.load(std::memory_order_relaxed); }, SPIN_COUNT);
                 currentState.raw = state.load(std::memory_order_relaxed);
             }
         }
@@ -85,7 +85,7 @@ void FiberMutex::lockSharedSlow(State currentState, uint64_t * waitCycles) noexc
         if (ownerRunning)
         {
             spinWait(
-                [this]
+                [this]() noexcept
                 {
                     State s;
                     s.raw = state.load(std::memory_order_relaxed);

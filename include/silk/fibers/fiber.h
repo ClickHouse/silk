@@ -819,6 +819,7 @@ private:
     static void cancelIo(IoFuture * future) noexcept;
     static void cancelSleep(SleepFuture * future) noexcept;
     static void runScheduler(ProcessorState * processor) noexcept;
+    static void * schedulerThreadMain(void * processor) noexcept;
     static bool runServiceLoop(ProcessorState * processor, uint64_t waitNs, CpuTimer * timer) noexcept;
     static bool runStealLoop(ProcessorState * processor, uint64_t idleSinceCycles, CpuTimer * timer) noexcept;
     static bool parkProcessor(ProcessorState * processor, uint64_t waitNs, bool deadlineBounded, CpuTimer * timer) noexcept;
@@ -839,6 +840,7 @@ private:
     static void handleExpiredWaitersSlow(ProcessorState * processor, SleepFuture * sleepFuture, uint64_t nowCycles) noexcept;
     static void runFiber(Fiber * fiber, CpuTimer * timer) noexcept;
     static void runThreadWorker() noexcept;
+    static void * workerThreadMain(void * unused) noexcept;
 
     //
     // State.

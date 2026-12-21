@@ -87,7 +87,7 @@ TEST(SpinWait, returnsTrueWhenPredicateSatisfied)
     std::atomic<bool> flag{false};
     std::thread setter([&] { flag.store(true, std::memory_order_release); });
 
-    bool result = spinWait([&] { return flag.load(std::memory_order_acquire); }, SPIN_COUNT);
+    bool result = spinWait([&]() noexcept { return flag.load(std::memory_order_acquire); }, SPIN_COUNT);
     setter.join();
 
     // Either the spin caught it or the predicate was satisfied — the flag is true.
@@ -98,13 +98,13 @@ TEST(SpinWait, returnsTrueWhenPredicateSatisfied)
 TEST(SpinWait, returnsFalseWhenExhausted)
 {
     // Predicate never becomes true.
-    bool result = spinWait([] { return false; }, 8);
+    bool result = spinWait([]() noexcept { return false; }, 8);
     EXPECT_FALSE(result);
 }
 
 TEST(SpinWait, returnsTrueImmediately)
 {
-    bool result = spinWait([] { return true; }, SPIN_COUNT);
+    bool result = spinWait([]() noexcept { return true; }, SPIN_COUNT);
     EXPECT_TRUE(result);
 }
 
