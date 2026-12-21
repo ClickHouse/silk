@@ -190,7 +190,7 @@ uint64_t FiberFuture::waitForMultiple(FiberFuture ** futureArray, uint64_t futur
 
     if (waitState.completionCounter.load(std::memory_order_acquire) < outstandingCount)
     {
-        while (!spinWait([&] { return waitState.completionCounter.load(std::memory_order_relaxed) >= outstandingCount; }))
+        while (!spinWait([&]() noexcept { return waitState.completionCounter.load(std::memory_order_relaxed) >= outstandingCount; }))
         {
             schedYield();
         }

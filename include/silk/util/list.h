@@ -20,6 +20,9 @@ template <typename T, ListEntry T::* nodePtr>
 class List
 {
 public:
+    /** An empty list. */
+    List() noexcept = default;
+
     /** Return true if the list contains no objects. */
     bool empty() const noexcept { return impl.empty(); }
 

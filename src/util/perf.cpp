@@ -1,5 +1,7 @@
 #include <silk/util/perf.h>
 
+#include <silk/util/assert.h>
+#include <silk/util/memory.h>
 #include <silk/util/platform.h>
 
 #include <atomic>
@@ -21,14 +23,22 @@ void Perf::initialize() noexcept
 
     uint32_t processorCount = getProcessorCount();
 
-    simpleCounters = std::make_unique<CounterInfo[]>(NUM_SIMPLE_COUNTERS);
-    memCounters = std::make_unique<CounterInfo[]>(NUM_MEM_COUNTERS);
+    simpleCounters = makeArray<CounterInfo>(NUM_SIMPLE_COUNTERS);
+    SILK_ASSERT(simpleCounters, "could not allocate the simple counter infos");
 
-    processorState = std::make_unique<ProcessorState[]>(processorCount);
+    memCounters = makeArray<CounterInfo>(NUM_MEM_COUNTERS);
+    SILK_ASSERT(memCounters, "could not allocate the memory counter infos");
+
+    processorState = makeArray<ProcessorState>(processorCount);
+    SILK_ASSERT(processorState, "could not allocate the per-CPU counters");
+
     for (uint32_t cpu = 0; cpu < processorCount; ++cpu)
     {
-        processorState[cpu].simpleCounters = std::make_unique<SimpleCounter[]>(NUM_SIMPLE_COUNTERS);
-        processorState[cpu].memCounters = std::make_unique<MemCounter[]>(NUM_MEM_COUNTERS);
+        processorState[cpu].simpleCounters = makeArray<SimpleCounter>(NUM_SIMPLE_COUNTERS);
+        SILK_ASSERT(processorState[cpu].simpleCounters, "could not allocate the simple counters: cpu=%u", cpu);
+
+        processorState[cpu].memCounters = makeArray<MemCounter>(NUM_MEM_COUNTERS);
+        SILK_ASSERT(processorState[cpu].memCounters, "could not allocate the memory counters: cpu=%u", cpu);
     }
 }
 

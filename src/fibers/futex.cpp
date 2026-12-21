@@ -23,7 +23,7 @@ int FiberFutex::wait(uint64_t token, uint64_t * waitCycles) noexcept
     if (!currentState.hasWaiters && !currentState.stopped)
     {
         spinWait(
-            [this, token]
+            [this, token]() noexcept
             {
                 State s;
                 s.raw = state.load(std::memory_order_relaxed);

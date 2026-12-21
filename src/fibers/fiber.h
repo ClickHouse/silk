@@ -19,10 +19,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
-#include <thread>
 
 #include <fcontext.h>
 #include <liburing.h>
+#include <pthread.h>
 #include <sched.h>
 #include <semaphore.h>
 
@@ -555,8 +555,8 @@ struct FiberScheduler::SchedulerState
         uint16_t schedulerThreadCount = 0;
         uint16_t workerThreadCount = 0;
 
-        std::unique_ptr<std::thread[]> schedulerThreads;
-        std::unique_ptr<std::thread[]> workerThreads;
+        std::unique_ptr<pthread_t[]> schedulerThreads;
+        std::unique_ptr<pthread_t[]> workerThreads;
 
         // The set of active CPUs. Worker threads pin to it so silk never runs
         // fibers on reserved cores.

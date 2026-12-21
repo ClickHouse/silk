@@ -11,6 +11,7 @@
 #include <silk/util/bounded-queue.h>
 #include <silk/util/list.h>
 #include <silk/util/memory-pool.h>
+#include <silk/util/memory.h>
 #include <silk/util/perf.h>
 #include <silk/util/platform.h>
 #include <silk/util/queue.h>
@@ -27,7 +28,6 @@
 #include <memory>
 #include <mutex>
 #include <new>
-#include <thread>
 #include <utility>
 
 #include <cxxabi.h>
@@ -426,7 +426,11 @@ int FiberScheduler::ProcessorState::initialize(uint16_t cpu) noexcept
 
     if (options.enableProfiler)
     {
-        profiler = std::make_unique<Profiler>();
+        profiler = makeUnique<Profiler>();
+        if (!profiler)
+        {
+            return ENOMEM;
+        }
     }
 
     uint64_t nowCycles = Tsc::getCycles();
@@ -830,10 +834,16 @@ int FiberScheduler::initialize(const Options * userOptions) noexcept
     options.backlogAgeCycles = Tsc::nanosecondsToCycles(options.maxWaitNs);
     options.spinThresholdCycles = Tsc::nanosecondsToCycles(options.spinThresholdNs);
 
-    scheduler = new SchedulerState();
+    scheduler = new (std::nothrow) SchedulerState();
+    if (!scheduler)
+    {
+        return ENOMEM;
+    }
+
     scheduler->cpuController.initialize(options.backlogAgeCycles);
 
-    scheduler->waiterTable = std::make_unique<WaitStack[]>(options.waiterTableSize);
+    scheduler->waiterTable = makeArray<WaitStack>(options.waiterTableSize);
+    SILK_ASSERT(scheduler->waiterTable, "could not allocate the waiter table");
     scheduler->waiterTableMask = options.waiterTableSize - 1;
 
     scheduler->processorCount = getProcessorCount();
@@ -842,7 +852,8 @@ int FiberScheduler::initialize(const Options * userOptions) noexcept
         "configured CPU count %d exceeds the supported maximum %d",
         scheduler->processorCount,
         kInvalidProcessorNumber);
-    scheduler->processorState = std::make_unique<ProcessorState[]>(scheduler->processorCount);
+    scheduler->processorState = makeArray<ProcessorState>(scheduler->processorCount);
+    SILK_ASSERT(scheduler->processorState, "could not allocate the processor states");
 
     cpu_set_t processCpuSet;
     CPU_ZERO(&processCpuSet);
@@ -854,7 +865,8 @@ int FiberScheduler::initialize(const Options * userOptions) noexcept
     }
 
     CPU_ZERO(&scheduler->activeMask);
-    scheduler->homeProcessor = std::make_unique<ProcessorState *[]>(scheduler->processorCount);
+    scheduler->homeProcessor = makeArray<ProcessorState *>(scheduler->processorCount);
+    SILK_ASSERT(scheduler->homeProcessor, "could not allocate the home processor table");
 
     uint16_t activeCount = 0;
     for (uint16_t cpu = 0; cpu < scheduler->processorCount; ++cpu)
@@ -890,7 +902,8 @@ int FiberScheduler::initialize(const Options * userOptions) noexcept
     }
 
     scheduler->schedulerThreadCount = activeCount;
-    scheduler->schedulerThreads = std::make_unique<std::thread[]>(scheduler->schedulerThreadCount);
+    scheduler->schedulerThreads = makeArray<pthread_t>(scheduler->schedulerThreadCount);
+    SILK_ASSERT(scheduler->schedulerThreads, "could not allocate the scheduler threads");
 
     buildStealCandidates();
 
@@ -902,7 +915,9 @@ int FiberScheduler::initialize(const Options * userOptions) noexcept
     {
         if (CPU_ISSET(cpu, &scheduler->activeMask))
         {
-            scheduler->schedulerThreads[threadIndex++] = std::thread(runScheduler, &scheduler->processorState[cpu]);
+            r = ::pthread_create(
+                &scheduler->schedulerThreads[threadIndex++], nullptr, schedulerThreadMain, &scheduler->processorState[cpu]);
+            SILK_ASSERT(!r, "could not start a scheduler thread: r=%d", r);
         }
     }
 
@@ -934,19 +949,40 @@ int FiberScheduler::initialize(const Options * userOptions) noexcept
     }
 
     scheduler->workerThreadCount = scheduler->schedulerThreadCount;
-    scheduler->workerThreads = std::make_unique<std::thread[]>(scheduler->workerThreadCount);
+    scheduler->workerThreads = makeArray<pthread_t>(scheduler->workerThreadCount);
+    SILK_ASSERT(scheduler->workerThreads, "could not allocate the worker threads");
 
     for (uint16_t i = 0; i < scheduler->workerThreadCount; ++i)
     {
-        scheduler->workerThreads[i] = std::thread(runThreadWorker);
+        r = ::pthread_create(&scheduler->workerThreads[i], nullptr, workerThreadMain, nullptr);
+        if (r)
+        {
+            scheduler->workerThreadCount = i;
+            destroy();
+            return r;
+        }
     }
 
     return 0;
 }
 
+void * FiberScheduler::schedulerThreadMain(void * processor) noexcept
+{
+    runScheduler(static_cast<ProcessorState *>(processor));
+    return nullptr;
+}
+
+void * FiberScheduler::workerThreadMain(void * unused) noexcept
+{
+    SILK_UNUSED(unused);
+    runThreadWorker();
+    return nullptr;
+}
+
 void FiberScheduler::buildStealCandidates() noexcept
 {
-    auto topologies = std::make_unique<CpuTopology[]>(scheduler->processorCount);
+    std::unique_ptr<CpuTopology[]> topologies = makeArray<CpuTopology>(scheduler->processorCount);
+    SILK_ASSERT(topologies, "could not allocate the CPU topologies");
     readCpuTopologies(topologies.get(), scheduler->processorCount);
 
     uint16_t candidateCount = scheduler->processorCount - 1;
@@ -959,7 +995,8 @@ void FiberScheduler::buildStealCandidates() noexcept
         }
 
         // Build an array of CPUs with the estimated stealing cost.
-        processor->stealCandidates = std::make_unique<StealCandidate[]>(candidateCount);
+        processor->stealCandidates = makeArray<StealCandidate>(candidateCount);
+        SILK_ASSERT(processor->stealCandidates, "could not allocate the steal candidates");
 
         uint16_t i = 0;
         for (uint16_t other = 0; other < scheduler->processorCount; ++other)
@@ -1026,7 +1063,8 @@ void FiberScheduler::buildStealCandidates() noexcept
     // Build the prefix order - whole cores first, HT siblings after - so growth always
     // engages a whole idle core before any sibling of a running CPU. The scheduler boots
     // at full width and the idle decay shrinks the prefix from the right.
-    scheduler->prefixOrder = std::make_unique<uint16_t[]>(scheduler->processorCount);
+    scheduler->prefixOrder = makeArray<uint16_t>(scheduler->processorCount);
+    SILK_ASSERT(scheduler->prefixOrder, "could not allocate the prefix order");
     uint16_t orderIndex = 0;
 
     for (uint16_t cpu = 0; cpu < scheduler->processorCount; ++cpu)
@@ -1073,7 +1111,8 @@ void FiberScheduler::destroy() noexcept
 
     for (uint16_t i = 0; i < scheduler->schedulerThreadCount; ++i)
     {
-        scheduler->schedulerThreads[i].join();
+        int r = ::pthread_join(scheduler->schedulerThreads[i], nullptr);
+        SILK_ASSERT(!r, "could not join a scheduler thread: r=%d", r);
     }
 
     for (uint16_t i = 0; i < scheduler->workerThreadCount; ++i)
@@ -1083,7 +1122,8 @@ void FiberScheduler::destroy() noexcept
 
     for (uint16_t i = 0; i < scheduler->workerThreadCount; ++i)
     {
-        scheduler->workerThreads[i].join();
+        int r = ::pthread_join(scheduler->workerThreads[i], nullptr);
+        SILK_ASSERT(!r, "could not join a worker thread: r=%d", r);
     }
 
     // Processors are destroyed only after every scheduler and worker thread
@@ -1161,11 +1201,7 @@ __attribute__((noinline)) Fiber * FiberScheduler::getCurrentFiber() noexcept
         {
             // getCurrentFiber has no failure return, so ENOMEM cannot propagate.
             fiber = new (std::nothrow) Fiber(true);
-
-            if (!fiber)
-            {
-                SILK_FAIL("could not allocate a proxy fiber");
-            }
+            SILK_ASSERT(fiber, "could not allocate a proxy fiber");
         }
         proxyFiberSlot.fiber = fiber;
     }
@@ -1839,7 +1875,8 @@ bool FiberScheduler::runServiceLoop(ProcessorState * processor, uint64_t waitNs,
         {
             if (effectiveWaitNs < options.spinThresholdNs)
             {
-                bool spinHit = spinWait([=] { return processor->hasWork() || scheduler->stopping.load(std::memory_order_relaxed); });
+                bool spinHit
+                    = spinWait([=]() noexcept { return processor->hasWork() || scheduler->stopping.load(std::memory_order_relaxed); });
                 processor->window.countWait(spinHit);
             }
             else
