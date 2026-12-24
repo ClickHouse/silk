@@ -701,6 +701,23 @@ __attribute__((noinline)) bool FiberScheduler::ProcessorState::submitIoSlow(uint
 {
     std::lock_guard lock(submissionLock);
 
+    return submitIoLocked(startCycles);
+}
+
+// Submit another processor's pending SQEs. A held submissionLock is mostly a submit in progress, so skip it
+// rather than spin through its syscall.
+void FiberScheduler::ProcessorState::trySubmitIo() noexcept
+{
+    if (sqReady() && submissionLock.try_lock())
+    {
+        std::lock_guard lock(submissionLock, std::adopt_lock);
+
+        submitIoLocked(Tsc::getCycles());
+    }
+}
+
+bool FiberScheduler::ProcessorState::submitIoLocked(uint64_t startCycles) noexcept
+{
     uint32_t count = sqReady();
     if (count == 0)
     {
@@ -1949,6 +1966,9 @@ bool FiberScheduler::runStealLoop(ProcessorState * processor, uint64_t idleSince
         {
             continue;
         }
+
+        // The victim submits only between fibers, so the SQEs behind a long fiber wait for its end.
+        victim->trySubmitIo();
 
         didWork |= runServiceLoop(victim, 0, timer);
 
