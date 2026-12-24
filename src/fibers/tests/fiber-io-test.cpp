@@ -1,7 +1,9 @@
 #include <silk/fibers/fiber.h>
+#include <silk/util/platform.h>
 
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <cerrno>
 #include <cstdint>
 #include <cstdlib>
@@ -46,6 +48,59 @@ TEST(FiberIo, asyncIoFromThread)
     EXPECT_EQ(r, 0);
     EXPECT_EQ(bytesRead, sizeof(msg));
     EXPECT_STREQ(buf, msg);
+
+    ::close(fds[0]);
+    ::close(fds[1]);
+}
+
+// A fiber that never yields holds its processor right after it queues a write, so only the steal loop of
+// another processor can submit the write.
+TEST(FiberIo, thiefSubmitsIoOfBlockedProcessor)
+{
+    if (getAvailableProcessorCount() < 2)
+    {
+        GTEST_SKIP() << "requires at least 2 CPUs";
+    }
+
+    struct Params
+    {
+        int writeFd;
+        std::atomic<bool> * stop;
+
+        static int fiberMain(Params * params) noexcept
+        {
+            char byte = 'x';
+            iovec part{&byte, sizeof(byte)};
+            uint64_t bytesWritten;
+            FiberScheduler::IoFuture future;
+            FiberScheduler::write(params->writeFd, &part, 1, 0, &bytesWritten, &future);
+
+            while (!params->stop->load(std::memory_order_relaxed))
+            {
+                cpuPause();
+            }
+
+            return future.wait();
+        }
+    };
+
+    int fds[2];
+    int r = ::pipe(fds);
+    ASSERT_EQ(r, 0);
+
+    std::atomic<bool> stop{false};
+    FiberFuture blocker;
+    r = FiberScheduler::run(Params::fiberMain, {fds[1], &stop}, &blocker);
+    ASSERT_EQ(r, 0);
+
+    // The timeout only bounds a failing run: with no thief the write waits for the stop.
+    pollfd readable{.fd = fds[0], .events = POLLIN, .revents = 0};
+    int readyCount = ::poll(&readable, 1, 10'000);
+
+    stop.store(true, std::memory_order_relaxed);
+    r = blocker.wait();
+    ASSERT_EQ(r, 0);
+    ASSERT_EQ(readyCount, 1);
 
     ::close(fds[0]);
     ::close(fds[1]);

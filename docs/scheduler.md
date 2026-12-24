@@ -197,8 +197,10 @@ Thresholds reflect cache warming cost: fiber stealing moves potentially hundreds
 
 `runStealLoop` computes `idleCycles = now - idleSinceCycles` and a budget deadline of `now + idleCycles`. It walks `stealCandidates[]` cheapest first, breaking immediately if `idleCycles < candidate->costCycles`. For each candidate it:
 
-1. Calls `runServiceLoop(victim)` - the `try_lock` handles concurrency.
-2. Drains `victim->readyQueue` via repeated `dequeue()`, calling `runFiber` for each fiber, until the queue is empty or the budget deadline passes.
+1. Skips it if its last service pass is younger than `Options::spinThresholdNs` (20 us).
+2. Calls `victim->trySubmitIo()`. A processor submits its ring only between fibers, so while it runs a long fiber, the SQEs of its earlier fibers and of the running one reach the kernel only through a helper. `submissionLock` serializes the helper with the owner; a helper that finds it held skips the submit, since the holder is mostly submitting the same SQEs. The submit does not count as `didWork`: it leaves nothing to run.
+3. Calls `runServiceLoop(victim)` - the `try_lock` handles concurrency.
+4. Drains `victim->readyQueue` via repeated `dequeue()`, calling `runFiber` for each fiber, until the queue is empty or the budget deadline passes.
 
 The deadline is shared across all candidates and all fiber steals, bounding total steal time to `idleCycles`.
 

@@ -333,6 +333,8 @@ struct FiberScheduler::ProcessorState
     bool enqueueIo(IoFuture * future, Setup && setup) noexcept;
     bool submitIo(bool flush) noexcept;
     bool submitIoSlow(uint64_t startCycles) noexcept;
+    bool submitIoLocked(uint64_t startCycles) noexcept;
+    void trySubmitIo() noexcept;
 
     void insertSuspended(Fiber * fiber) noexcept;
     void removeSuspended(Fiber * fiber) noexcept;
