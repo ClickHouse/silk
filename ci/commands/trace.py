@@ -22,8 +22,8 @@ THREAD_KINDS = ["none", "scheduler", "worker", "external"]
 # Schema argument type ids in order; a cpu argument is a processor number, INVALID_PROCESSOR meaning none.
 ARG_TYPES = ["uint", "int", "bool", "enum", "pointer", "fiber", "text", "cpu"]
 INVALID_PROCESSOR = 1 << 10
-# Entries of the tracer's change history (mask and events lines): a dump with this many may have lost older
-# changes.
+# Entries of the change history (mask and switch lines) of a binary that wrote no snapshot line: a dump
+# of it with this many may have lost older changes. A newer dump says so with a history-truncated line.
 MASK_HISTORY_SIZE = 64
 # The 16-bit unsigned arguments of silk's own events that are processor numbers in a dump without the cpu
 # type; widths are not.
@@ -209,6 +209,8 @@ class Dump:
     disabled_overflow: bool = False
     anchor_realtime_ns: int = 0
     history_entries: int = 0
+    history_truncated: bool = False
+    missing_buffers: int = 0
     snapshot_cycles: int = 0
     capture_cycles: int = 0
     unknown_events: dict[int, Event] = field(default_factory=dict)
@@ -234,6 +236,13 @@ class Dump:
             if group_provider == provider and group_name == name:
                 return bit
         return None
+
+    def is_history_truncated(self) -> bool:
+        """True when the change history may have lost older entries: the dump says so, or, for a binary
+        that wrote no snapshot line, it holds as many entries as such a binary keeps."""
+        if self.snapshot_cycles:
+            return self.history_truncated
+        return self.history_entries >= MASK_HISTORY_SIZE
 
     def count_dropped_continuation(self) -> int:
         return sum(buffer.dropped_continuation for buffer in self.buffers)
@@ -300,6 +309,10 @@ def _parse_schema(lines: list[str], dump: Dump) -> dict[int, Event]:
                 dump.disabled_events.add(int(words[1]))
             elif words[0] == "disabled-overflow":
                 dump.disabled_overflow = True
+            elif words[0] == "history-truncated":
+                dump.history_truncated = True
+            elif words[0] == "missing-buffers":
+                dump.missing_buffers = int(words[1])
             elif words[0] == "snapshot":
                 dump.snapshot_cycles = int(words[1])
             elif words[0] == "capture":
@@ -671,13 +684,15 @@ def load_symbols(dump: Dump, binary: str) -> None:
         log.error("could not read the symbols of %s: %s", binary, result.stderr.strip())
         sys.exit(1)
     symbols: dict[int, str] = {}
+    # Matched while reading: another symbol at the same address (an alias, identical code folding) may
+    # replace the anchor's name in symbols.
+    anchor: int | None = None
     for line in result.stdout.splitlines():
         address, kind, name = (line.split(" ", 2) + ["", ""])[:3]
         if kind in ("T", "t", "W", "w") and address:
-            symbols[int(address, 16)] = name
-    anchor = next(
-        (address for address, name in symbols.items() if name == ANCHOR_SYMBOL), None
-    )
+            symbols.setdefault(int(address, 16), name)
+            if name == ANCHOR_SYMBOL:
+                anchor = int(address, 16)
     if anchor is None or not dump.anchor_address:
         log.warning(
             "%s has no %s or the dump has no anchor; pointers stay raw",
@@ -810,11 +825,20 @@ def compute_stats(dump: Dump, facts: "Facts", selection: "Selection") -> list[st
             "coverage: facts across a group-off period, an event switch change, or a time the history does "
             "not cover are cut and not counted"
         )
-    if facts.complete_from:
+    if dump.missing_buffers:
         lines.append(
-            f"lost history: a ring lost records before {(dump.to_ns(facts.complete_from) - records[0].ns) / 1e6:.3f} ms; "
-            "ready waits and IO operations that start before are ambiguous and not counted"
+            f"missing buffers: {dump.missing_buffers:,} threads found no free ring; their events are not in the "
+            "dump, so an enqueue outside a run has an unknown waker"
         )
+    for bound, pairs in (
+        (facts.complete_from, "ready waits"),
+        (facts.io_complete_from, "IO operations"),
+    ):
+        if bound:
+            lines.append(
+                f"lost history: a ring may have lost records before {(dump.to_ns(bound) - records[0].ns) / 1e6:.3f} "
+                f"ms; {pairs} that start before are ambiguous and not counted"
+            )
 
     counts: dict[str, int] = {}
     verdicts: dict[str, int] = {}
@@ -1138,7 +1162,8 @@ def _get_fiber_states(
     enqueue_after: dict[int, Record] = {
         wait.switch_out.eid: wait.enqueue
         for wait in facts.ready_waits
-        if wait.switch_out is not None and is_supported(wait.quality)
+        if wait.switch_out is not None
+        and (is_supported(wait.quality) or wait.quality == "cut")
     }
     for open_enqueue in facts.open_enqueues:
         if open_enqueue.switch_out is not None and open_enqueue.quality != "ambiguous":
@@ -1371,26 +1396,32 @@ class _PerfettoExport:
                     f"{epoch.get_label()} (ring {epoch.ring})",
                     ROOT_TRACK,
                 )
-        # Thread tracks: the slice events merged with the instants by timestamp, then slot.
-        slice_events: list[_TrackEvent] = []
+        # Thread tracks: the slice events of each track merged with its own instants by timestamp, then
+        # slot; slots of different rings are not compared.
+        slice_events: dict[int, list[_TrackEvent]] = {}
         for track, slices in self.get_thread_slices().items():
-            slice_events += self.get_slice_events(track, slices)
-        slice_events.sort(key=lambda event: (event[0], event[1], event[2]))
-        next_slice = 0
+            events = self.get_slice_events(track, slices)
+            events.sort(key=lambda event: (event[0], event[1], event[2]))
+            slice_events[track] = events
+        next_slice = {track: 0 for track in slice_events}
         written = 0
         for record in self.dump.records:
             if not self.kept[record.eid]:
                 continue
+            track = THREAD_TRACKS + record.epoch
+            events = slice_events.get(track, [])
             key = (record.ns, record.slot * 2)
             while (
-                next_slice < len(slice_events) and slice_events[next_slice][:2] <= key
+                next_slice.get(track, 0) < len(events)
+                and events[next_slice[track]][:2] <= key
             ):
-                self.write_event(slice_events[next_slice])
-                next_slice += 1
+                self.write_event(events[next_slice[track]])
+                next_slice[track] += 1
             self.write_record(record)
             written += 1
-        for event in slice_events[next_slice:]:
-            self.write_event(event)
+        for track, events in slice_events.items():
+            for event in events[next_slice[track] :]:
+                self.write_event(event)
         # Fiber tracks, one after the other, each in time order; a stop is an instant.
         stops: dict[int, list[Record]] = {}
         for run in self.runs:

@@ -16,7 +16,6 @@ from dataclasses import dataclass, field
 
 from ci.commands.trace import (
     INVALID_PROCESSOR,
-    MASK_HISTORY_SIZE,
     Dump,
     Record,
     RingEpoch,
@@ -137,7 +136,7 @@ class Coverage:
         shared: list[tuple[int, int]] = []
         entries = [cycles for cycles, _ in dump.mask_history]
         entries += [cycles for cycles, _, _ in dump.event_switches]
-        if dump.history_entries >= MASK_HISTORY_SIZE and entries:
+        if dump.is_history_truncated() and entries:
             shared.append((0, min(entries)))
         if dump.snapshot_cycles:
             shared.append((dump.snapshot_cycles + 1, NEVER))
@@ -167,10 +166,13 @@ class Coverage:
         self.has_gaps = any(starts for starts, _ in self.off.values())
 
     def has_gap(self, requirement: str, begin: int, end: int) -> bool:
-        """True when requirement is not proven recorded at some point of the cycles [begin, end]."""
+        """True when requirement is not proven recorded at some point of the cycles between begin and end, in
+        either order: a ring's TSC can step back."""
         starts, ends = self.off[requirement]
         if not starts:
             return False
+        if begin > end:
+            begin, end = end, begin
         index = bisect.bisect_right(starts, end) - 1
         return index >= 0 and ends[index] > begin
 
@@ -183,8 +185,11 @@ class Coverage:
         return self.has_gap(requirement, cycles, max(cycles, self.end))
 
     def get_gap_start(self, requirement: str, begin: int, end: int) -> int | None:
-        """The first cycles of [begin, end] at which requirement is not proven recorded, or None."""
+        """The first cycles between begin and end, in either order, at which requirement is not proven
+        recorded, or None."""
         starts, ends = self.off[requirement]
+        if begin > end:
+            begin, end = end, begin
         index = bisect.bisect_right(starts, begin) - 1
         if index >= 0 and ends[index] > begin:
             return begin
@@ -222,7 +227,7 @@ class ReadyWait:
     caused the wake: for an enqueue right after a FiberSuspendCancel in its ring, the run of the
     FiberWakeWhileSuspending of that suspension; else actor, the run that wrote the enqueue. quality is ok,
     unproven, cut (FiberEnqueue, FiberRun or FIBER was not proven recorded between the enqueue and the run)
-    or ambiguous (a lost record or an equal TSC across rings may belong between them). holder_quality is ok
+    or ambiguous (a lost record or an equal TSC across rings may belong between them). holder_quality is none for a shared-queue enqueue (no target CPU), ok
     (holder is the run on the target CPU, or None for an idle CPU), unknown (the target ring, its actor, or
     the coverage does not show that time) or ambiguous (equal TSC or overlapping runs). waker_quality is ok,
     or unknown when the run that wrote the enqueue or the wake is not known, the wake of a cancelled
@@ -590,6 +595,7 @@ class _Pairing:
         self.open_cancels: dict[int, tuple[Record, Record | None]] = {}
         self.switch_outs: dict[int, Record] = {}
         self.open_ios: dict[tuple[int, int], IoOp] = {}
+        self.missing_buffers = dump.missing_buffers
         lost = any(buffer.has_lost_history() for buffer in dump.buffers)
         first_cycles = dump.records[0].cycles if dump.records else 0
         self.lengths = _QueueLengths(
@@ -632,9 +638,12 @@ class _Pairing:
         if enqueue.eid in facts.actor_unknown:
             return None, "unknown"
         if facts.actor[enqueue.eid] is None:
-            # A deferred enqueue whose cancel or wake was not recorded would look like this one.
+            # A deferred enqueue whose cancel or wake was not recorded would look like this one, and so
+            # would one caused by a thread that found no free ring.
             since = switch_out.cycles if switch_out is not None else enqueue.cycles
             if coverage.has_gap("wake", since, enqueue.cycles):
+                return None, "unknown"
+            if self.missing_buffers:
                 return None, "unknown"
         return None, "ok"
 
@@ -868,10 +877,12 @@ def _find_holders(facts: Facts, dump: Dump) -> None:
     for cpu, ring in ring_of_cpu.items():
         records = dump.rings[ring]
         if records:
+            # Slot order is not TSC order: the ring covers up to its newest TSC, and a wrapped ring from
+            # its first TSC plus its largest backward step, as for the lost-history bound.
             lost = dump.buffers[ring].has_lost_history()
             by_cpu[cpu] = _CpuRuns(
-                records[0].cycles if lost else 0,
-                records[-1].cycles,
+                records[0].cycles + _get_backward_step(records) if lost else 0,
+                max(record.cycles for record in records),
                 facts.unknown_actor.get(ring, ([], [])),
             )
     for run in facts.runs:
@@ -883,6 +894,8 @@ def _find_holders(facts: Facts, dump: Dump) -> None:
     for wait in facts.ready_waits:
         target = wait.target
         if target is None:
+            # A shared-queue enqueue: no CPU the fiber waited behind.
+            wait.holder_quality = "none"
             continue
         enqueue = wait.enqueue
         if ring_of_cpu.get(target) == enqueue.buffer:
@@ -913,15 +926,22 @@ def _get_complete_from(dump: Dump, roles: tuple[str, ...]) -> int:
             continue
         if not any(record.event.role in roles for record in records):
             continue
-        backward = 0
-        newest = 0
-        for record in records:
-            if record.cycles < newest:
-                backward = max(backward, newest - record.cycles)
-            else:
-                newest = record.cycles
-        complete_from = max(complete_from, records[0].cycles + backward)
+        complete_from = max(
+            complete_from, records[0].cycles + _get_backward_step(records)
+        )
     return complete_from
+
+
+def _get_backward_step(records: list[Record]) -> int:
+    """The largest step back in TSC between a record and the newest before it in a ring."""
+    backward = 0
+    newest = 0
+    for record in records:
+        if record.cycles < newest:
+            backward = max(backward, newest - record.cycles)
+        else:
+            newest = record.cycles
+    return backward
 
 
 def _mark_migrations(runs: list[Run]) -> None:

@@ -5,12 +5,12 @@ import re
 import sqlite3
 import sys
 import tempfile
+import urllib.parse
 
 from ci.commands.process import log
 from ci.commands.trace import (
     FIBER_NAMES,
     INVALID_PROCESSOR,
-    MASK_HISTORY_SIZE,
     POINTER_NAMES,
     Dump,
     Event,
@@ -25,7 +25,7 @@ from ci.commands.trace import (
 )
 from ci.commands.trace_facts import Facts, Run, build_facts
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 # The derived tables, their grain, and what each column means. Stored in the doc table, printed by schema.
 DOCS: dict[str, tuple[str, dict[str, str]]] = {
@@ -36,9 +36,10 @@ DOCS: dict[str, tuple[str, dict[str, str]]] = {
         "coverage (known, or unknown: no change history, no snapshot line, or more disabled events than the dump "
         "lists; then every group and event counts as on, and the facts are unproven, not ok), snapshot_ns (the "
         "configuration horizon: the coverage after it is unknown), capture_start_ns, complete_from_ns (up to "
-        "then a ring may have lost records), "
+        "then a ring with fiber records may have lost records), io_complete_from_ns (the same for IO), "
         "dropped_continuation (two-slot records whose second slot is not a continuation), "
-        "dropped_before_capture, unknown_records, io_unmatched_completions",
+        "dropped_before_capture, unknown_records, io_unmatched_completions, missing_buffers (threads that found "
+        "no free ring; when not 0, a NULL waker is unknown, not proven absent: such a thread may have woken it)",
         {},
     ),
     "ring": (
@@ -88,6 +89,14 @@ DOCS: dict[str, tuple[str, dict[str, str]]] = {
         {
             "disabled": "1 when the event's switch was off at the dump; 0 when on; NULL when the dump's list of "
             "disabled events may be incomplete (no snapshot line, or disabled-overflow)",
+        },
+    ),
+    "arg_def": (
+        "one row per argument of a declared event",
+        {
+            "view_column": "the argument's column in the typed view: its name, with the arg_ prefix when an "
+            "event column or an earlier column has it; a text part names its joined value; NULL for a later "
+            "text part",
         },
     ),
     "fiber": (
@@ -167,7 +176,11 @@ DOCS: dict[str, tuple[str, dict[str, str]]] = {
             "holder_run_id": "the run executing on target_cpu when the fiber was queued there: what it waited "
             "behind; NULL when the CPU was idle or parked, or its ring does not show the time",
             "holder_fiber_id": "fiber of holder_run_id",
-            "holder_quality": "ok (holder_run_id is the run on target_cpu, or NULL for an idle CPU); unproven in "
+            "suspended_run_id": "the run whose FiberSwitchOut the facts pair with this enqueue: the fiber's "
+            "previous switch-out, when no gap, lost history or run comes between; NULL otherwise",
+            "suspended_ns": "enqueue_ns minus the end of suspended_run_id: the time off the CPU",
+            "holder_quality": "none for a shared-queue enqueue (no target CPU); ok (holder_run_id is the run on "
+            "target_cpu, or NULL for an idle CPU); unproven in "
             "a dump whose coverage is not known; unknown "
             "when the target ring or the FIBER coverage does not show the enqueue time; ambiguous when a run "
             "starts or ends at the same TSC value or two runs overlap",
@@ -216,7 +229,7 @@ DOCS: dict[str, tuple[str, dict[str, str]]] = {
             "quality": "ok;"
             " unproven when the records support it but the dump does not prove its coverage (meta coverage unknown);"
             " right_open when the dump has no completion; ambiguous when a later IoEnqueue reused the future and "
-            "processor first, a ring may have lost records after the enqueue (meta complete_from_ns), or the "
+            "processor first, a ring may have lost records after the enqueue (meta io_complete_from_ns), or the "
             "enqueue and the completion have equal TSC values in different rings; cut when IO, IoEnqueue or "
             "IoComplete was not proven recorded between them",
         },
@@ -255,6 +268,8 @@ DOCS: dict[str, tuple[str, dict[str, str]]] = {
             "from_width": "width before",
             "to_width": "width after",
             "processor": "producer of a grow, the shrinking processor of a shrink",
+            "started": "the processor a grow started; NULL for a shrink and in a dump whose Grow has no started "
+            "argument",
             "door": "VOTE, BACKLOG or STANDBY for a grow",
             "verdict_eid": "for a VOTE grow, the GROW WindowVerdict of the same ring and epoch with the same raw "
             "cycles and target from_width + 1 (the scheduler writes both with one TSC value); NULL when there is "
@@ -270,7 +285,10 @@ SUPPORTED = "IN ('ok', 'unproven')"
 # The labels of a ready wait's waker and holder: the quality first, so a candidate whose attribution is not
 # supported reads unknown; no fiber and idle only when the absence is supported.
 WAKER_LABEL = f"CASE WHEN w.waker_quality {SUPPORTED} THEN coalesce(wf.label, 'no fiber') ELSE 'unknown' END"
-HOLDER_LABEL = f"CASE WHEN w.holder_quality {SUPPORTED} THEN coalesce(hf.label, 'idle') ELSE w.holder_quality END"
+HOLDER_LABEL = (
+    "CASE WHEN w.holder_quality = 'none' THEN 'shared queue' "
+    f"WHEN w.holder_quality {SUPPORTED} THEN coalesce(hf.label, 'idle') ELSE w.holder_quality END"
+)
 
 # Stored queries: name, the question it answers, the SQL. A :fiber parameter takes --fiber.
 RECIPES: list[tuple[str, str, str]] = [
@@ -354,20 +372,27 @@ FROM io_op WHERE quality {SUPPORTED} GROUP BY opcode ORDER BY ops DESC""",
     ),
     (
         "suspend-reasons",
-        "Suspend reasons (callback) by run count and by time off the CPU until the next enqueue.",
+        "Suspend reasons (callback) by run count, and the time off the CPU until the enqueue the facts pair with "
+        "the switch-out (measured: the suspensions with one).",
         f"""SELECT coalesce(r.callback_name, printf('0x%x', r.callback)) AS reason, count(*) AS suspends,
-       sum(w.enqueue_ns - r.end_ns) AS off_cpu_ns
+       count(w.run_id) AS measured, sum(w.suspended_ns) AS off_cpu_ns
 FROM fiber_run r
-LEFT JOIN fiber_run nxt ON nxt.run_id = (SELECT min(run_id) FROM fiber_run x WHERE x.fiber_id = r.fiber_id AND x.run_id > r.run_id)
-LEFT JOIN ready_wait w ON w.run_id = nxt.run_id AND w.quality {SUPPORTED}
+LEFT JOIN ready_wait w ON w.suspended_run_id = r.run_id AND w.quality {SUPPORTED}
 WHERE r.end_kind = 'switch_out' GROUP BY reason ORDER BY suspends DESC LIMIT 20""",
     ),
     (
         "cpu-time",
-        "Per scheduler CPU: time running fibers and time parked, over the span the ring covers.",
-        f"""WITH span AS (SELECT ring_id, max(ts_ns) - min(ts_ns) AS ns FROM event GROUP BY ring_id),
-run AS (SELECT ring_id, sum(end_ns - start_ns) AS ns FROM fiber_run WHERE quality {SUPPORTED} GROUP BY ring_id),
-park AS (SELECT ring_id, sum(end_ns - start_ns) AS ns FROM park_interval WHERE quality {SUPPORTED} GROUP BY ring_id)
+        "Per scheduler CPU: time running fibers and time parked, over the span its records other than "
+        "ThreadAttach cover; a run or park open at the end counts up to the ring's last record.",
+        f"""WITH span AS (
+  SELECT e.ring_id, min(e.ts_ns) AS first_ns, max(e.ts_ns) AS last_ns, max(e.ts_ns) - min(e.ts_ns) AS ns
+  FROM event e JOIN event_type t USING(type_id)
+  WHERE NOT (t.provider = 'Trace' AND t.name = 'ThreadAttach') GROUP BY e.ring_id),
+run AS (SELECT ring_id, sum(coalesce(end_ns, last_ns) - start_ns) AS ns FROM fiber_run
+        WHERE quality {SUPPORTED} OR quality = 'right_open' GROUP BY ring_id),
+park AS (SELECT p.ring_id, sum(coalesce(p.end_ns, s.last_ns) - p.start_ns) AS ns
+         FROM park_interval p JOIN span s USING(ring_id)
+         WHERE p.quality {SUPPORTED} OR p.quality = 'right_open' GROUP BY p.ring_id)
 SELECT g.processor AS cpu, s.ns AS span_ns,
        round(100.0 * coalesce(run.ns, 0) / s.ns, 1) AS fiber_pct,
        round(100.0 * coalesce(park.ns, 0) / s.ns, 1) AS parked_pct
@@ -412,6 +437,76 @@ def _get_fiber_label_sql(column: str) -> str:
     )
 
 
+# The columns every typed view takes from event; an argument of the same name gets the arg_ prefix.
+VIEW_EVENT_COLUMNS = (
+    "eid",
+    "ring_id",
+    "slot",
+    "epoch_id",
+    "cycles",
+    "ts_ns",
+    "cpu",
+    "actor_run_id",
+)
+
+
+def _get_text_groups(event: Event) -> list[tuple[str, list[int]]]:
+    """The text arguments of event as (name, positions): contiguous parts base0, base1, ... form one value
+    base, as display_args joins them; a name of digits only stays itself."""
+    groups: list[tuple[str, list[int]]] = []
+    previous_text = False
+    for position, arg in enumerate(event.args):
+        if arg.type != "text":
+            previous_text = False
+            continue
+        base = arg.name.rstrip("0123456789") or arg.name
+        if previous_text and groups[-1][0] == base and arg.name != base + "0":
+            groups[-1][1].append(position)
+        else:
+            groups.append((base, [position]))
+        previous_text = True
+    return groups
+
+
+def get_view_columns(event: Event) -> list[tuple[str, str, int]]:
+    """The (SQL expression, column name, argument position) of each argument column of the typed view of
+    event. Payload table column aN holds argument N; a name taken by an event column or an earlier column
+    gets the arg_ prefix; a text value names the position of its first part."""
+    taken = set(VIEW_EVENT_COLUMNS)
+    columns: list[tuple[str, str, int]] = []
+
+    def add(expression: str, name: str, position: int) -> None:
+        while name.lower() in taken:
+            name = "arg_" + name
+        taken.add(name.lower())
+        columns.append((expression, name, position))
+
+    for position, arg in enumerate(event.args):
+        column = f"p.a{position}"
+        if arg.type == "enum" and arg.enum_names:
+            cases = " ".join(
+                f"WHEN {code} THEN '{label}'"
+                for code, label in enumerate(arg.enum_names)
+            )
+            add(f"CASE {column} {cases} ELSE {column} END", arg.name, position)
+        elif arg.type == "fiber":
+            add(column, arg.name, position)
+            add(_get_fiber_label_sql(column), arg.name + "_label", position)
+        elif arg.type == "pointer":
+            add(column, arg.name, position)
+            add(f"printf('0x%x', {column})", arg.name + "_hex", position)
+        elif arg.type == "cpu":
+            add(f"NULLIF({column}, {INVALID_PROCESSOR})", arg.name, position)
+        elif arg.type != "text":
+            add(column, arg.name, position)
+    for base, positions in _get_text_groups(event):
+        expression = " || ".join(
+            f"coalesce(p.a{position}, '')" for position in positions
+        )
+        add(expression, base, positions[0])
+    return columns
+
+
 def _create_event_tables(
     db: sqlite3.Connection, events: dict[int, Event], view_names: dict[int, str]
 ) -> None:
@@ -419,43 +514,14 @@ def _create_event_tables(
         view = view_names[event.id]
         table = "p_" + view[3:]
         columns = "".join(
-            f', "{arg.name}" {"TEXT" if arg.type == "text" else "INTEGER"}'
-            for arg in event.args
+            f', a{position} {"TEXT" if arg.type == "text" else "INTEGER"}'
+            for position, arg in enumerate(event.args)
         )
         db.execute(f'CREATE TABLE "{table}" (eid INTEGER PRIMARY KEY{columns})')
-        selects = []
-        for arg in event.args:
-            column = f'p."{arg.name}"'
-            if arg.type == "enum":
-                cases = " ".join(
-                    f"WHEN {code} THEN '{label}'"
-                    for code, label in enumerate(arg.enum_names)
-                )
-                selects.append(
-                    f'CASE {column} {cases} ELSE {column} END AS "{arg.name}"'
-                )
-            elif arg.type == "fiber":
-                selects.append(f'{column} AS "{arg.name}"')
-                selects.append(f'{_get_fiber_label_sql(column)} AS "{arg.name}_label"')
-            elif arg.type == "pointer":
-                selects.append(f'{column} AS "{arg.name}"')
-                selects.append(f"printf('0x%x', {column}) AS \"{arg.name}_hex\"")
-            elif arg.type == "cpu":
-                selects.append(f'NULLIF({column}, {INVALID_PROCESSOR}) AS "{arg.name}"')
-            elif arg.type != "text":
-                selects.append(f'{column} AS "{arg.name}"')
-        # Text parts base0, base1, ... become one column base.
-        texts: dict[str, list[str]] = {}
-        for arg in event.args:
-            if arg.type == "text":
-                texts.setdefault(arg.name.rstrip("0123456789"), []).append(
-                    f'p."{arg.name}"'
-                )
-        for base, parts in texts.items():
-            selects.append(
-                " || ".join(f"coalesce({part}, '')" for part in parts) + f' AS "{base}"'
-            )
-        select_list = "".join(", " + select for select in selects)
+        select_list = "".join(
+            f', {expression} AS "{name}"'
+            for expression, name, _ in get_view_columns(event)
+        )
         db.execute(
             f'CREATE VIEW "{view}" AS SELECT e.eid, e.ring_id, e.slot, e.epoch_id, e.cycles, e.ts_ns, e.cpu, '
             f'e.actor_run_id{select_list} FROM "{table}" p JOIN event e USING(eid)'
@@ -475,7 +541,7 @@ TABLES = """
                              group_names TEXT, type_id INTEGER, enabled INTEGER);
     CREATE TABLE event_type(type_id INTEGER PRIMARY KEY, provider TEXT, name TEXT, grp TEXT, slots INTEGER,
                             view TEXT, disabled INTEGER);
-    CREATE TABLE arg_def(type_id INTEGER, pos INTEGER, name TEXT, type TEXT, bits INTEGER,
+    CREATE TABLE arg_def(type_id INTEGER, pos INTEGER, name TEXT, type TEXT, bits INTEGER, view_column TEXT,
                          PRIMARY KEY(type_id, pos));
     CREATE TABLE enum_label(type_id INTEGER, pos INTEGER, code INTEGER, label TEXT,
                             PRIMARY KEY(type_id, pos, code));
@@ -491,7 +557,8 @@ TABLES = """
                             enqueue_kind TEXT, target_cpu INTEGER, enqueue_actor_run_id INTEGER,
                             waker_run_id INTEGER, waker_fiber_id INTEGER, waker_quality TEXT, wake_eid INTEGER,
                             holder_run_id INTEGER, holder_fiber_id INTEGER, holder_quality TEXT,
-                            enqueue_ns INTEGER, run_ns INTEGER, wait_ns INTEGER, quality TEXT);
+                            enqueue_ns INTEGER, run_ns INTEGER, wait_ns INTEGER, quality TEXT,
+                            suspended_run_id INTEGER, suspended_ns INTEGER);
     CREATE TABLE dispatch_pass(pass_id INTEGER PRIMARY KEY, ring_id INTEGER, exec_cpu INTEGER,
                                dispatched INTEGER, members INTEGER, distinct_fibers INTEGER,
                                first_run_ns INTEGER, end_ns INTEGER, quality TEXT);
@@ -511,6 +578,7 @@ INDEXES = """
     CREATE INDEX run_by_fiber ON fiber_run(fiber_id, run_id);
     CREATE INDEX run_by_pass ON fiber_run(pass_id);
     CREATE INDEX wait_by_waker ON ready_wait(waker_fiber_id);
+    CREATE INDEX wait_by_suspended_run ON ready_wait(suspended_run_id);
 """
 
 
@@ -536,7 +604,7 @@ def _get_offset_ns(dump: Dump, cycles: int, origin: int) -> str:
 def _write_meta(db: sqlite3.Connection, dump: Dump, facts: Facts, origin: int) -> None:
     if not dump.history_entries:
         mask_history = "absent"
-    elif dump.history_entries >= MASK_HISTORY_SIZE:
+    elif dump.is_history_truncated():
         mask_history = "partial"
     else:
         mask_history = "complete"
@@ -552,10 +620,15 @@ def _write_meta(db: sqlite3.Connection, dump: Dump, facts: Facts, origin: int) -
             ("snapshot_ns", _get_offset_ns(dump, dump.snapshot_cycles, origin)),
             ("capture_start_ns", _get_offset_ns(dump, dump.capture_cycles, origin)),
             ("complete_from_ns", _get_offset_ns(dump, facts.complete_from, origin)),
+            (
+                "io_complete_from_ns",
+                _get_offset_ns(dump, facts.io_complete_from, origin),
+            ),
             ("dropped_continuation", str(dump.count_dropped_continuation())),
             ("dropped_before_capture", str(dump.count_dropped_before_capture())),
             ("unknown_records", str(dump.unknown_records)),
             ("io_unmatched_completions", str(facts.io_unmatched)),
+            ("missing_buffers", str(dump.missing_buffers)),
         ],
     )
     group_names = {bit: name for bit, (_, name) in dump.groups.items()}
@@ -657,10 +730,13 @@ def _write_schema(
                 _get_disabled(dump, event.id),
             ),
         )
+        view_columns: dict[int, str] = {}
+        for _, name, position in get_view_columns(event):
+            view_columns.setdefault(position, name)
         for pos, arg in enumerate(event.args):
             db.execute(
-                "INSERT INTO arg_def VALUES (?, ?, ?, ?, ?)",
-                (event.id, pos, arg.name, arg.type, arg.bits),
+                "INSERT INTO arg_def VALUES (?, ?, ?, ?, ?, ?)",
+                (event.id, pos, arg.name, arg.type, arg.bits, view_columns.get(pos)),
             )
             for code, label in enumerate(arg.enum_names):
                 db.execute(
@@ -737,6 +813,7 @@ def _write_events(
 
 
 def _write_facts(db: sqlite3.Connection, facts: Facts, origin: int) -> None:
+    run_by_end = {run.end.eid: run for run in facts.runs if run.end is not None}
     run_rows: list[tuple[object, ...]] = []
     for run in facts.runs:
         end = run.end
@@ -769,7 +846,7 @@ def _write_facts(db: sqlite3.Connection, facts: Facts, origin: int) -> None:
     db.executemany(f"INSERT INTO fiber_run VALUES ({', '.join('?' * 16)})", run_rows)
 
     db.executemany(
-        f"INSERT INTO ready_wait VALUES ({', '.join('?' * 17)})",
+        f"INSERT INTO ready_wait VALUES ({', '.join('?' * 19)})",
         [
             (
                 wait.run.record.eid,
@@ -789,6 +866,12 @@ def _write_facts(db: sqlite3.Connection, facts: Facts, origin: int) -> None:
                 wait.run.record.ns - origin,
                 wait.run.record.ns - wait.enqueue.ns,
                 wait.quality,
+                (
+                    _get_run_id(run_by_end.get(wait.switch_out.eid))
+                    if wait.switch_out
+                    else None
+                ),
+                wait.enqueue.ns - wait.switch_out.ns if wait.switch_out else None,
             )
             for wait in facts.ready_waits
         ],
@@ -894,6 +977,9 @@ def _write_width_change(db: sqlite3.Connection, dump: Dump, facts: Facts) -> Non
     }
     if not {"Grow", "Shrink"} <= roles.keys():
         return
+    grow = next(event for event in dump.events.values() if event.role == "Grow")
+    # The processor a grow started; NULL in a dump whose Grow has no started argument.
+    started = "g.started" if "started" in grow.position else "NULL"
     db.executescript(
         "CREATE TABLE verdict_link(change_eid INTEGER PRIMARY KEY, verdict_eid INTEGER);"
     )
@@ -903,11 +989,11 @@ def _write_width_change(db: sqlite3.Connection, dump: Dump, facts: Facts) -> Non
     db.execute(
         f"""CREATE VIEW width_change AS
         SELECT g.eid AS change_eid, g.ts_ns, 'grow' AS change, g."from" AS from_width, g."from" + 1 AS to_width,
-               g.producer AS processor, g.door,
+               g.producer AS processor, {started} AS started, g.door,
                (SELECT l.verdict_eid FROM verdict_link l WHERE l.change_eid = g.eid) AS verdict_eid
         FROM "{roles["Grow"]}" g
         UNION ALL
-        SELECT s.eid, s.ts_ns, 'shrink', s."from", s."to", s.processor, NULL, NULL FROM "{roles["Shrink"]}" s"""
+        SELECT s.eid, s.ts_ns, 'shrink', s."from", s."to", s.processor, NULL, NULL, NULL FROM "{roles["Shrink"]}" s"""
     )
 
 
@@ -972,7 +1058,8 @@ def _open(path: str) -> sqlite3.Connection:
     if not os.path.exists(path):
         log.error("%s does not exist; build it with ./bb trace index DUMP", path)
         sys.exit(1)
-    return sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    uri = "file:" + urllib.parse.quote(os.path.abspath(path)) + "?mode=ro"
+    return sqlite3.connect(uri, uri=True)
 
 
 def _print_rows(cursor: sqlite3.Cursor, limit: int) -> None:
@@ -990,7 +1077,14 @@ def _print_rows(cursor: sqlite3.Cursor, limit: int) -> None:
 
 def cmd_trace_schema(path: str, table: str) -> None:
     """Describe the index: every table and view with its grain, or one table's columns."""
-    db = _open(path)
+    try:
+        _describe(_open(path), table)
+    except sqlite3.Error as error:
+        log.error("could not describe %s: %s", table or path, error)
+        sys.exit(1)
+
+
+def _describe(db: sqlite3.Connection, table: str) -> None:
     if not table:
         print(
             "tables and views (./bb trace schema DB TABLE for columns, ./bb trace report DB for stored queries):"
@@ -1048,4 +1142,8 @@ def cmd_trace_report(path: str, name: str, params: TraceParams) -> None:
     print(f"# {row[0]}")
     if params.show_sql:
         print(row[1])
-    _print_rows(db.execute(row[1], {"fiber": params.fiber}), params.limit)
+    try:
+        _print_rows(db.execute(row[1], {"fiber": params.fiber}), params.limit)
+    except sqlite3.Error as error:
+        log.error("stored query %s failed on this index: %s", name, error)
+        sys.exit(1)

@@ -1645,9 +1645,14 @@ def _trace_format_args(args, values, names):
 
 
 def _trace_parse_fiber(text):
-    cpu, _, rest = text.split("(")[0].partition(":")
-    counter, _, category = rest.partition("/c")
-    return int(counter) | int(cpu) << 46 | int(category or 0) << 56
+    """Return the FiberId of a cpu:counter[/cCATEGORY] label; raise ValueError for another text."""
+    match = re.fullmatch(r"(\d+):(\d+)(?:/c(\d+))?(?:\(.*\))?", text)
+    if not match:
+        raise ValueError("fiber %s is not cpu:counter[/cCATEGORY]" % text)
+    cpu, counter, category = int(match[1]), int(match[2]), int(match[3] or 0)
+    if cpu > 0x3FF or counter >= 1 << 46 or category > 0xFF:
+        raise ValueError("fiber %s is out of range" % text)
+    return counter | cpu << 46 | category << 56
 
 
 def _trace_get_capture_cycles(state):
@@ -1849,6 +1854,11 @@ def _trace_history_lines(state, newest):
             if i == count - size:
                 lines.append("mask %d %d" % (int(change["cycles"]), int(change["groupMask"])))
             lines.append("switch %d %d %d" % (int(change["cycles"]), int(change["eventId"]), int(kind == 1)))
+        if switches and count > size:
+            lines.append("history-truncated")
+        missing = _trace_field(state, "missingBufferCount")
+        if switches and missing is not None and int(_atomic_load(missing)):
+            lines.append("missing-buffers %d" % int(_atomic_load(missing)))
         if switches:
             lines.append("snapshot %d" % newest)
     capture = _trace_get_capture_cycles(state)
@@ -1866,10 +1876,32 @@ def _trace_check_stopped(command):
         raise RuntimeError("%s needs every thread stopped: use all-stop mode, or interrupt every thread" % command)
 
 
+def _trace_is_core():
+    """Return True when the inferior is a core file, which gdb cannot change or call into."""
+    connection = getattr(gdb.selected_inferior(), "connection", None)
+    if connection is not None:
+        return connection.type == "core"
+    try:
+        return "core dump" in gdb.execute("info target", to_string=True)
+    except gdb.error:
+        return False
+
+
+def _trace_read_tsc():
+    """Return the inferior's current TSC through an inferior call of silk::Tsc::getCycles, or None when the
+    binary has no out-of-line copy of it or the call fails."""
+    try:
+        return int(gdb.parse_and_eval("silk::Tsc::getCycles()"))
+    except (gdb.error, RuntimeError):
+        return None
+
+
 def _trace_record_mask(state, mask):
-    """Append a group mask change to the tracer's history, stamped one past both the newest record and the
-    newest history entry: every thread is stopped, so every later record is stamped after it. Every field is
-    encoded before the first write to the inferior. A binary without a history records nothing."""
+    """Append a group mask change to the tracer's history, stamped with the inferior's current TSC, read
+    through an inferior call, and at least one past both the newest record and the newest history entry:
+    every thread is stopped, so every later record is stamped after it. Without the call, the stamp is the
+    latter and the change looks earlier than it was. Every field is encoded before the first write to the
+    inferior. A binary without a history records nothing."""
     entries, history, count = _trace_get_history(state)
     if history is None:
         return False
@@ -1880,8 +1912,9 @@ def _trace_record_mask(state, mask):
     size = history.type.range()[1] + 1
     change = history[int(count) % size]
     newest = max([_trace_get_newest_cycles(list(_trace_buffers(state)))] + [int(entry["cycles"]) for entry in entries])
+    cycles = max(newest + 1, _trace_read_tsc() or 0)
     writes = []
-    for name, value in (("cycles", newest + 1), ("groupMask", mask), ("eventId", 0), ("kind", 0)):
+    for name, value in (("cycles", cycles), ("groupMask", mask), ("eventId", 0), ("kind", 0)):
         field = _trace_field(change, name)
         if field is not None:
             writes.append((int(field.address), value.to_bytes(field.type.sizeof, "little")))
@@ -1990,6 +2023,8 @@ class FiberDumpTrace(gdb.Command):
             for i in range(0, len(words), 2):
                 if words[i] == "--last":
                     last = int(words[i + 1])
+                    if last <= 0:
+                        raise ValueError("--last %d: the count must be positive" % last)
                 elif words[i] == "--cpu":
                     cpu = int(words[i + 1])
                 elif words[i] == "--fiber":
@@ -2001,6 +2036,7 @@ class FiberDumpTrace(gdb.Command):
             return
 
         try:
+            _trace_check_stopped("fiber-dump-trace")
             _dump_trace(last, cpu, fiber)
         except (RuntimeError, gdb.error, gdb.MemoryError) as error:
             print("fiber-dump-trace: %s" % error)
@@ -2025,6 +2061,8 @@ class FiberTraceGroups(gdb.Command):
                 mask = int(arg.strip(), 0)
                 if not 0 <= mask < 1 << 64:
                     raise ValueError("the mask %s is not a 64-bit unsigned value" % arg.strip())
+                if _trace_is_core():
+                    raise RuntimeError("a core file cannot be changed; the mask can only be shown")
                 _trace_check_stopped("fiber-trace-groups MASK")
                 if not _trace_record_mask(state, mask):
                     print("fiber-trace-groups: this binary keeps no group history; dumps cannot show the change")

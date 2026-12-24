@@ -77,9 +77,11 @@ def _start_local_server(
     ]
     if params.print_counters:
         args += ["--print-counters"]
-    if params.trace or params.trace_out:
+    if params.trace or params.trace_out or params.trace_slots:
         if os.path.basename(net_perf) != "net-perf":
-            log.error("--trace and --trace-out need the silk net-perf server")
+            log.error(
+                "--trace, --trace-out and --trace-slots need the silk net-perf server"
+            )
             sys.exit(1)
         if params.trace:
             args += ["--trace-groups", params.trace]

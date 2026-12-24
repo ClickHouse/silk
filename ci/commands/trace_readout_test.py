@@ -5,6 +5,8 @@ Usage, from the source root:
     trace_readout_test.py --synthetic-only [WORKDIR]  the synthetic dump only (default WORKDIR build/tmp/trace-readout)
 """
 
+import contextlib
+import io
 import os
 import sqlite3
 import struct
@@ -28,7 +30,11 @@ from ci.commands.trace import (  # noqa: E402
     _get_fiber_states,
 )
 from ci.commands.trace_facts import Facts, Selection, build_facts  # noqa: E402
-from ci.commands.trace_index import build_index  # noqa: E402
+from ci.commands.trace_index import (  # noqa: E402
+    build_index,
+    cmd_trace_report,
+    cmd_trace_schema,
+)
 
 
 def check(condition: bool, message: str) -> None:
@@ -176,6 +182,7 @@ SCHEMA: list[
                     ("from", UINT, 0, 0, 16, ""),
                     ("producer", CPU, 0, 16, 16, ""),
                     ("door", ENUM, 1, 0, 8, "VOTE,BACKLOG,STANDBY"),
+                    ("started", CPU, 1, 8, 16, ""),
                 ],
             ),
             (
@@ -237,6 +244,18 @@ SCHEMA: list[
             ("foo", 32, 1, []),
             ("foo_4099", 32, 1, []),
             ("Foo", 32, 1, []),
+            # Argument names of event columns, an enum without names, a text part named by digits.
+            (
+                "Collide",
+                32,
+                1,
+                [
+                    ("eid", UINT, 0, 0, 16, ""),
+                    ("cpu", UINT, 0, 16, 16, ""),
+                    ("mode", ENUM, 1, 0, 8, ""),
+                    ("0", TEXT, 2, 0, 64, ""),
+                ],
+            ),
         ],
     ),
 ]
@@ -446,6 +465,7 @@ def build_synthetic_rings() -> (
     ring5 = [
         encode(920, 5, "ThreadAttach", [400, INVALID_PROCESSOR, EXTERNAL], "Trace"),
         encode(1003, 5, "IoComplete", [7, A], "App"),
+        encode(1004, 5, "Collide", [7, 9, 2, encode_text("x")], "App"),
     ]
 
     def flatten(records: list[list[bytes]]) -> list[bytes]:
@@ -883,19 +903,26 @@ def check_synthetic_readers(dump: Dump, facts: Facts, workdir: str) -> None:
     )
     check(
         db.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
-        == ("3",)
+        == ("4",)
         and db.execute(
             "SELECT count(*) FROM doc WHERE object = 'verdict_link'"
         ).fetchone()
         == (3,),
-        "the index has schema version 3 and documents verdict_link",
+        "the index has schema version 4 and documents verdict_link",
     )
     check(
         db.execute(
             "SELECT count(DISTINCT view) FROM event_type WHERE provider = 'App'"
         ).fetchone()
-        == (4,),
+        == (5,),
         "event names whose views would collide get distinct views",
+    )
+    check(
+        db.execute(
+            "SELECT DISTINCT started FROM width_change WHERE change = 'grow'"
+        ).fetchall()
+        == [(0,)],
+        "width_change carries the processor a grow started",
     )
     verdicts = db.execute(
         "SELECT verdict_eid FROM width_change WHERE change = 'grow' ORDER BY ts_ns"
@@ -934,6 +961,26 @@ def check_synthetic_readers(dump: Dump, facts: Facts, workdir: str) -> None:
         == ("unknown", "unknown"),
         "the index stores the holder and waker quality",
     )
+    collide = db.execute(
+        'SELECT eid, cpu, arg_eid, arg_cpu, mode, "0" FROM ev_app_collide'
+    ).fetchall()
+    check(
+        collide == [(find(dump, 5, 2).eid, 5, 7, 9, 2, "x")],
+        f"arguments named like event columns get the arg_ prefix; an enum without names and a text named by "
+        f"digits are plain columns ({collide})",
+    )
+    measured = db.execute(
+        "SELECT count(*), sum(suspended_ns < 0), count(suspended_run_id) FROM ready_wait"
+    ).fetchone()
+    check(
+        measured[0] > 0 and measured[1] == 0 and measured[2] > 0,
+        f"ready waits carry the suspension the facts pair with them ({measured})",
+    )
+    odd_path = os.path.join(workdir, "odd?name#%.sqlite")
+    build_index(dump, odd_path)
+    with contextlib.redirect_stdout(io.StringIO()):
+        cmd_trace_schema(odd_path, "fiber_run")
+    check(True, "an index path with ?, # and % opens read-only")
     for name, sql_text in db.execute("SELECT name, sql_text FROM recipe").fetchall():
         db.execute(sql_text, {"fiber": ""}).fetchall()
     check(True, "every stored query runs on the synthetic index")
@@ -1039,8 +1086,8 @@ def check_perfetto_window(dump: Dump, facts: Facts, workdir: str) -> None:
 
 
 # Fibers of the attribution dump.
-F1, Q1, J, W1, K1, T1, O1, Q2, X1, P2, T2 = (
-    make_fiber(3, counter) for counter in range(1, 12)
+F1, Q1, J, W1, K1, T1, O1, Q2, X1, P2, T2, V2, S2 = (
+    make_fiber(3, counter) for counter in range(1, 14)
 )
 PROXY_KIND = 4
 FUTURE7, FUTURE8, FUTURE9 = 0x7700, 0x7800, 0x7900
@@ -1100,6 +1147,12 @@ def build_attribution_rings() -> (
         encode(3200, 2, "Grow", [4, 2, 0]),
         encode(3300, 2, "FiberRun", [T2, 2]),
         encode(3310, 2, "FiberSwitchOut", [T2, CALLBACK]),
+        encode(3320, 2, "FiberRun", [V2, 2]),
+        encode(3330, 2, "FiberSwitchOut", [V2, CALLBACK]),
+        encode(3500, 2, "FiberRun", [V2, 2]),
+        encode(3510, 2, "FiberSwitchOut", [V2, CALLBACK]),
+        encode(3600, 2, "FiberRun", [S2, 2]),
+        encode(3610, 2, "FiberSwitchOut", [S2, CALLBACK]),
     ]
     ring3 = [
         encode(1000, 3, "ThreadAttach", [13, INVALID_PROCESSOR, EXTERNAL], "Trace"),
@@ -1107,6 +1160,8 @@ def build_attribution_rings() -> (
         encode(3020, 3, "IoEnqueue", [FUTURE9, 2, 1, 3]),
         encode(3300, 3, "IoComplete", [FUTURE7, 3, 0]),
         encode(3300, 3, "FiberEnqueue", [T2, INVALID_PROCESSOR, 2, 1]),
+        encode(3350, 3, "FiberEnqueue", [V2, INVALID_PROCESSOR, 2, 1]),
+        encode(3550, 3, "FiberEnqueue", [S2, INVALID_PROCESSOR, INVALID_PROCESSOR, 2]),
         encode(3700, 3, "IoEnqueue", [FUTURE8, 3, 1, 4]),
         encode(3800, 3, "IoComplete", [FUTURE8, 3, 0]),
         encode(4500, 3, "FiberEnqueue", [O1, INVALID_PROCESSOR, 2, 1]),
@@ -1143,6 +1198,8 @@ def check_attribution(workdir: str) -> None:
         f"mask 0 {ALL_GROUPS}",
         f"switch 1300 {RUN_ID} 0",
         f"switch 1500 {RUN_ID} 1",
+        f"switch 3400 {RUN_ID} 0",
+        f"switch 3450 {RUN_ID} 1",
         "snapshot 5000",
     ]
     write_dump(path, build_attribution_rings(), lines)
@@ -1178,7 +1235,7 @@ def check_attribution(workdir: str) -> None:
     check(
         facts.io_complete_from == 3900
         and facts.complete_from == 0
-        and io[(3, 5)].quality == "ambiguous",
+        and io[(3, 7)].quality == "ambiguous",
         f"a backdated first record widens the lost-history bound of its ring's kind ({facts.io_complete_from})",
     )
     states = _get_fiber_states(dump, facts, Selection(dump, TraceParams()))
@@ -1204,7 +1261,7 @@ def check_attribution(workdir: str) -> None:
         == [
             ("running cpu1", 2300, 2310),
             ("suspended", 2310, 2350),
-            ("ready", 2350, 5000),
+            ("ready", 2350, 3400),
         ],
         f"a fiber queued again after its switch-out is suspended up to the enqueue, then ready ({x1_states})",
     )
@@ -1212,6 +1269,26 @@ def check_attribution(workdir: str) -> None:
         P2 not in states
         and P2 not in {item.enqueue.get("fiber") for item in facts.open_enqueues},
         "a PROXY enqueue is an instant: no ready state and no open enqueue",
+    )
+    v2_states = [(item.name, item.start_ns, item.end_ns) for item in states[V2]]
+    check(
+        ("suspended", 3330, 3350) in v2_states and ("ready", 3350, 3400) in v2_states,
+        f"a cut ready wait keeps its suspended and ready states up to the gap ({v2_states})",
+    )
+    shared = waits[(2, 17)]
+    check(
+        shared.target is None and shared.holder_quality == "none",
+        "a shared-queue wait has no holder, not an idle one",
+    )
+    check(
+        facts.coverage.has_gap("run", 3460, 3420)
+        and facts.coverage.get_gap_start("run", 3460, 3420) == 3420,
+        "a coverage check between a later and an earlier TSC sees the gap between them",
+    )
+    lines = compute_stats(dump, facts, Selection(dump, TraceParams()))
+    check(
+        any("IO operations that start before" in line for line in lines),
+        "stats reports the lost-history bound of IO",
     )
     index_path = os.path.join(workdir, "attribution.sqlite")
     build_index(dump, index_path)
@@ -1223,6 +1300,36 @@ def check_attribution(workdir: str) -> None:
         verdicts == [(None,)] * 3,
         f"a verdict after its grow, or one two grows claim, is not linked ({verdicts})",
     )
+    check(
+        db.execute(
+            "SELECT value FROM meta WHERE key = 'io_complete_from_ns'"
+        ).fetchone()
+        == (str(dump.to_ns(3900) - dump.records[0].ns),),
+        "meta stores the lost-history bound of IO",
+    )
+    (long_waits,) = db.execute(
+        "SELECT sql_text FROM recipe WHERE name = 'long-waits'"
+    ).fetchone()
+    holders = {row[7] for row in db.execute(long_waits).fetchall()}
+    check(
+        "shared queue" in holders,
+        f"long-waits labels a shared-queue holder ({holders})",
+    )
+    db.execute("DROP VIEW width_change")
+    db.commit()
+    db.close()
+    for report, table in (("width-changes", ""), ("", "no_such_table")):
+        try:
+            if report:
+                cmd_trace_report(index_path, report, TraceParams())
+            else:
+                cmd_trace_schema(index_path, table)
+            check(False, "a failing query exits with an error")
+        except SystemExit as error:
+            check(
+                error.code == 1,
+                "a failing stored query or schema request exits with an error",
+            )
 
 
 def check_robust_decoding(workdir: str) -> None:
@@ -1301,6 +1408,37 @@ def check_robust_decoding(workdir: str) -> None:
             and "ok" not in {run.quality for run in variant.runs},
             f"a dump with {name} has unknown event coverage, and its facts are not ok",
         )
+    variant_path = os.path.join(workdir, "variant.trace")
+    write_dump(
+        variant_path,
+        rings,
+        [f"mask 1200 {ALL_GROUPS}", "history-truncated", "snapshot 2500"],
+    )
+    variant = build_facts(read_dump(variant_path))
+    check(
+        variant.coverage.known
+        and variant.coverage.has_gap("run", 1100, 1100)
+        and not variant.coverage.has_gap("run", 1300, 1300),
+        "a history-truncated dump has unknown coverage before its oldest entry only",
+    )
+    write_dump(
+        variant_path,
+        rings,
+        [f"mask 0 {ALL_GROUPS}", "missing-buffers 2", "snapshot 2500"],
+    )
+    variant_dump = read_dump(variant_path)
+    variant = build_facts(variant_dump)
+    outside = [
+        wait.waker_quality
+        for wait in variant.ready_waits
+        if wait.actor is None and wait.wake is None
+    ]
+    check(
+        variant_dump.missing_buffers == 2
+        and bool(outside)
+        and set(outside) == {"unknown"},
+        f"with missing buffers, an enqueue outside a run has an unknown waker ({outside})",
+    )
     old_index = os.path.join(workdir, "old.sqlite")
     build_index(dump, old_index)
     old_db = sqlite3.connect(old_index)

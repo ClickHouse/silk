@@ -232,6 +232,10 @@ def _run_tests():
 
     out = gdb.execute("fiber-dump-trace --last x", to_string=True)
     _check("bad argument" in out, "fiber-dump-trace: rejects a bad count")
+    out = gdb.execute("fiber-dump-trace --last 0", to_string=True)
+    _check("must be positive" in out, "fiber-dump-trace: rejects --last 0", dump=out)
+    out = gdb.execute("fiber-dump-trace --fiber -1:5", to_string=True)
+    _check("bad argument" in out, "fiber-dump-trace: rejects a negative fiber label", dump=out)
 
     path = "build/tmp/gdb-test.trace"
     os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -272,7 +276,20 @@ def _run_tests():
 
     out = gdb.execute("fiber-trace-groups", to_string=True)
     _check("0xffffffffffffffff" in out, "fiber-trace-groups: shows the mask", dump=out)
+
+
+def _run_mask_tests():
+    """The fiber-trace-groups MASK checks: run at the prompt, since the command makes an inferior call, which
+    gdb cannot make from inside a breakpoint stop method."""
+    if not bool(gdb.parse_and_eval("gdbTestTraceProbes")):
+        return
+    state = gdb.parse_and_eval("silk::Tracer::state")
     count_before = int(state["maskChangeCount"])
+    try:
+        tsc_before = int(gdb.parse_and_eval("silk::Tsc::getCycles()"))
+    except gdb.error:
+        # Inlined everywhere (LTO): fiber-trace-groups falls back to the newest record and entry + 1.
+        tsc_before = None
     out = gdb.execute("fiber-trace-groups 0x9", to_string=True)
     _check("0x9" in out, "fiber-trace-groups: sets the mask", dump=out)
     history = state["maskHistory"]
@@ -283,6 +300,14 @@ def _run_tests():
         "fiber-trace-groups: records the change in the tracer's history",
         dump=out,
     )
+    if tsc_before is None:
+        print("PASS: fiber-trace-groups: TSC stamp check skipped, silk::Tsc::getCycles is inlined")
+    else:
+        _check(
+            int(change["cycles"]) > tsc_before,
+            "fiber-trace-groups: stamps the change with the inferior's current TSC",
+            dump=out,
+        )
     out = gdb.execute("fiber-trace-groups 0xffffffffffffffff", to_string=True)
     second = history[(count_before + 1) % size]
     _check(
@@ -309,25 +334,32 @@ class _SleepBreakpoint(gdb.Breakpoint):
         # avoiding ambiguity with FiberScheduler::sleep vs ::sleep.
         super().__init__("gdb_ready", internal=True)
         self.silent = True
+        self.hit = False
 
     def stop(self):
+        # The inspection checks run here, while the inferior stops at the breakpoint; the mask checks, which
+        # make an inferior call, run at the prompt afterwards.
+        self.hit = True
         try:
             _run_tests()
         except Exception as exc:
             _fail(f"unexpected exception in test runner: {exc}")
-
-        n = len(_failures)
-        if n:
-            print(f"\n{n} test(s) FAILED")
-            gdb.execute("quit 1")
-        else:
-            print("\nAll tests PASSED")
-            gdb.execute("quit 0")
-
-        return True  # unreachable; quit already exited GDB
+        return True
 
 
 gdb.execute("set pagination off")
 gdb.execute("set confirm off")
-_SleepBreakpoint()
+_breakpoint = _SleepBreakpoint()
 gdb.execute("run")
+if not _breakpoint.hit:
+    _fail("the inferior did not reach gdb_ready")
+else:
+    try:
+        _run_mask_tests()
+    except Exception as exc:
+        _fail(f"unexpected exception in the mask tests: {exc}")
+if _failures:
+    print(f"\n{len(_failures)} test(s) FAILED")
+    gdb.execute("quit 1")
+print("\nAll tests PASSED")
+gdb.execute("quit 0")
