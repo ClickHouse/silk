@@ -13,7 +13,9 @@ Exits GDB with code 0 on success, 1 on any failure.
 """
 
 import gdb
+import os
 import re
+import struct
 
 # GDB Python scripts share a single interpreter namespace.  _fiber_val is
 # defined by fiber.py; its absence means fiber.py was not sourced first.
@@ -192,6 +194,137 @@ def _run_tests():
         "must be an integer" in out, "fiber-dump-counters: rejects a non-integer cpu"
     )
 
+    # --- fiber-dump-trace / fiber-trace-save / fiber-trace-groups ---------------
+
+    if not bool(gdb.parse_and_eval("gdbTestTraceProbes")):
+        # Built with bb configure --no-trace: the scheduler emits no events to read.
+        print("PASS: fiber-dump-trace: skipped, probes compiled out")
+        return
+
+    out = gdb.execute("fiber-dump-trace --last 2000", to_string=True)
+    creates = re.findall(r"FiberCreate\s+fiber=(\d+:\d+(?:/c\d+)?)", out)
+    _check(
+        len(creates) >= N_WAITERS + N_SLEEPERS + 2,
+        f"fiber-dump-trace: FiberCreate for every started fiber, got {len(creates)}",
+        dump=out,
+    )
+    _check("FiberRun" in out and "FiberSwitchOut" in out, "fiber-dump-trace: runs and switch-outs", dump=out)
+    callbacks = re.findall(r"FiberSwitchOut\s+fiber=\S+\s+callback=(\S+)", out)
+    _check(
+        callbacks and not any(callback.startswith("0x") for callback in callbacks),
+        f"fiber-dump-trace: suspend callbacks print as symbols, got {callbacks[:3]}",
+        dump=out,
+    )
+    _check(
+        re.search(r"FiberCreate\s+fiber=\d+:\d+\(\S+\)\s+entry=[^0\s]", out) is not None,
+        "fiber-dump-trace: fibers print with their entry function name",
+        dump=out,
+    )
+
+    if creates:
+        out = gdb.execute(f"fiber-dump-trace --fiber {creates[0]}", to_string=True)
+        lines = [line for line in out.splitlines() if line.strip()]
+        _check(
+            lines and all(f"fiber={creates[0]}" in line for line in lines),
+            f"fiber-dump-trace --fiber: only the records of {creates[0]}",
+            dump=out,
+        )
+
+    out = gdb.execute("fiber-dump-trace --last x", to_string=True)
+    _check("bad argument" in out, "fiber-dump-trace: rejects a bad count")
+    out = gdb.execute("fiber-dump-trace --last 0", to_string=True)
+    _check("must be positive" in out, "fiber-dump-trace: rejects --last 0", dump=out)
+    out = gdb.execute("fiber-dump-trace --fiber -1:5", to_string=True)
+    _check("bad argument" in out, "fiber-dump-trace: rejects a negative fiber label", dump=out)
+
+    path = "build/tmp/gdb-test.trace"
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    cutoffs = []
+    state = gdb.parse_and_eval("silk::Tracer::state")
+    for index in range(int(state["bufferCount"])):
+        buffer = state["buffers"][index]
+        capacity = int(buffer["slotMask"]) + 1
+        write_index = int(_atomic_load(buffer["writeIndex"]))
+        claim_index = int(_atomic_load(buffer["claimIndex"]))
+        cutoffs.append(max(0, max(write_index, claim_index) - capacity))
+    out = gdb.execute(f"fiber-trace-save {path}", to_string=True)
+    with open(path, "rb") as dump:
+        saved = dump.read()
+    _check(saved[:8] == b"SILKTRC\0", "fiber-trace-save: writes a dump", dump=out)
+    (anchor,) = struct.unpack_from("<Q", saved, 72)
+    anchor_symbol = gdb.execute(f"info symbol {anchor}", to_string=True) if anchor else ""
+    _check(
+        "dump(int" in anchor_symbol,
+        f"fiber-trace-save: writes the address of Tracer::dump(int, Error *) as anchor ({anchor_symbol.strip()})",
+        dump=out,
+    )
+    schema_end = saved.index(b"\nend\n", 80) + len(b"\nend\n")
+    _check(b"\nmask " in saved[80:schema_end], "fiber-trace-save: writes the group mask history", dump=out)
+    _check(b"\nsnapshot " in saved[80:schema_end], "fiber-trace-save: writes the history snapshot", dump=out)
+    footers = []
+    offset = schema_end
+    for _ in cutoffs:
+        slots = struct.unpack_from("<Q", saved, offset + 8)[0]
+        offset += 40 + slots * 32
+        footers.append(struct.unpack_from("<Q", saved, offset)[0])
+        offset += 8
+    _check(
+        offset == len(saved) and all(footer >= cutoff for footer, cutoff in zip(footers, cutoffs)),
+        f"fiber-trace-save: every ring footer cuts the claimed slots ({footers[:4]} >= {cutoffs[:4]})",
+        dump=out,
+    )
+
+    out = gdb.execute("fiber-trace-groups", to_string=True)
+    _check("0xffffffffffffffff" in out, "fiber-trace-groups: shows the mask", dump=out)
+
+
+def _run_mask_tests():
+    """The fiber-trace-groups MASK checks: run at the prompt, since the command makes an inferior call, which
+    gdb cannot make from inside a breakpoint stop method."""
+    if not bool(gdb.parse_and_eval("gdbTestTraceProbes")):
+        return
+    state = gdb.parse_and_eval("silk::Tracer::state")
+    count_before = int(state["maskChangeCount"])
+    try:
+        tsc_before = int(gdb.parse_and_eval("silk::Tsc::getCycles()"))
+    except gdb.error:
+        # Inlined everywhere (LTO): fiber-trace-groups falls back to the newest record and entry + 1.
+        tsc_before = None
+    out = gdb.execute("fiber-trace-groups 0x9", to_string=True)
+    _check("0x9" in out, "fiber-trace-groups: sets the mask", dump=out)
+    history = state["maskHistory"]
+    size = history.type.range()[1] + 1
+    change = history[count_before % size]
+    _check(
+        int(state["maskChangeCount"]) == count_before + 1
+        and int(change["groupMask"]) == 9
+        and int(change["kind"]) == 0
+        and int(change["publishedCycles"]) == int(change["cycles"]),
+        "fiber-trace-groups: records the change in the tracer's history",
+        dump=out,
+    )
+    if tsc_before is None:
+        print("PASS: fiber-trace-groups: TSC stamp check skipped, silk::Tsc::getCycles is inlined")
+    else:
+        _check(
+            int(change["cycles"]) > tsc_before,
+            "fiber-trace-groups: stamps the change with the inferior's current TSC",
+            dump=out,
+        )
+    out = gdb.execute("fiber-trace-groups 0xffffffffffffffff", to_string=True)
+    second = history[(count_before + 1) % size]
+    _check(
+        int(second["cycles"]) > int(change["cycles"]),
+        f"fiber-trace-groups: a later change is stamped later ({int(second['cycles'])} > {int(change['cycles'])})",
+        dump=out,
+    )
+    out = gdb.execute("fiber-trace-groups -1", to_string=True)
+    _check(
+        "not a 64-bit unsigned value" in out and int(state["maskChangeCount"]) == count_before + 2,
+        "fiber-trace-groups: rejects an invalid mask before writing anything",
+        dump=out,
+    )
+
 
 # Fiber counts created by gdb-test.cpp.
 N_WAITERS = 3
@@ -204,25 +337,32 @@ class _SleepBreakpoint(gdb.Breakpoint):
         # avoiding ambiguity with FiberScheduler::sleep vs ::sleep.
         super().__init__("gdb_ready", internal=True)
         self.silent = True
+        self.hit = False
 
     def stop(self):
+        # The inspection checks run here, while the inferior stops at the breakpoint; the mask checks, which
+        # make an inferior call, run at the prompt afterwards.
+        self.hit = True
         try:
             _run_tests()
         except Exception as exc:
             _fail(f"unexpected exception in test runner: {exc}")
-
-        n = len(_failures)
-        if n:
-            print(f"\n{n} test(s) FAILED")
-            gdb.execute("quit 1")
-        else:
-            print("\nAll tests PASSED")
-            gdb.execute("quit 0")
-
-        return True  # unreachable; quit already exited GDB
+        return True
 
 
 gdb.execute("set pagination off")
 gdb.execute("set confirm off")
-_SleepBreakpoint()
+_breakpoint = _SleepBreakpoint()
 gdb.execute("run")
+if not _breakpoint.hit:
+    _fail("the inferior did not reach gdb_ready")
+else:
+    try:
+        _run_mask_tests()
+    except Exception as exc:
+        _fail(f"unexpected exception in the mask tests: {exc}")
+if _failures:
+    print(f"\n{len(_failures)} test(s) FAILED")
+    gdb.execute("quit 1")
+print("\nAll tests PASSED")
+gdb.execute("quit 0")

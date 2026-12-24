@@ -1,7 +1,11 @@
 #include "report.h"
 
 #include <silk/fibers/fiber.h>
+#include <silk/util/assert.h>
+#include <silk/util/error.h>
+#include <silk/util/logger.h>
 #include <silk/util/perf.h>
+#include <silk/util/trace.h>
 
 #include <cstdio>
 #include <vector>
@@ -110,4 +114,36 @@ void printSchedulerLatency() noexcept
         printf("\n");
     }
     printf("  }\n");
+}
+
+int enableTraceGroups(const char * names) noexcept
+{
+    if (!silk::Tracer::COMPILED)
+    {
+        SILK_ERROR("could not enable trace groups '%s': the trace probes are compiled out (configure --no-trace)", names);
+        return EINVAL;
+    }
+
+    silk::Error error;
+    uint64_t mask;
+    int r = silk::Tracer::parseGroups(names, &mask, &error);
+    if (r)
+    {
+        SILK_ERROR("r=%d invalid trace groups '%s': %s", r, names, error.format().data());
+        return r;
+    }
+
+    silk::Tracer::setGroups(mask);
+    return 0;
+}
+
+int writeTraceDump(const char * path) noexcept
+{
+    silk::Error error;
+    int r = silk::Tracer::dump(path, &error);
+    if (r)
+    {
+        SILK_ERROR("r=%d could not write the trace dump %s: %s", r, path, error.format().data());
+    }
+    return r;
 }
