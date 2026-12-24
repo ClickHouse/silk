@@ -1649,9 +1649,18 @@ void FiberScheduler::enqueueIo(IoFuture * future, Setup && setup) noexcept
             break;
         }
 
-        // SQ ring full: yield to let the processor drain completions, then retry.
+        // SQ ring full: yield to let the processor drain completions, then retry. A completion callback has no fiber to
+        // yield, and threads that only requested a submit may have filled the ring: this thread serves no request before
+        // the callback returns, so it submits the ring itself.
         Perf::getSimpleCounter(simpleCounters[SQ_RING_OVERFLOW], processor->number).increment();
-        yield();
+        if (getCurrentFiber()->isProxyFiber && submitterThread)
+        {
+            processor->submitIo(true);
+        }
+        else
+        {
+            yield();
+        }
     }
 
     // runFiber submits the ring of the fiber's processor once the fiber suspends. A proxy fiber has no runFiber, and a
@@ -1774,11 +1783,18 @@ void FiberScheduler::cancelIo(IoFuture * future) noexcept
         ::io_uring_sqe_set_data64(sqe, CQE_TAG_CANCEL);
     };
 
-    // Retry if the SQ ring is temporarily full.
+    // Retry if the SQ ring is temporarily full. A completion callback submits the ring itself, see enqueueIo.
     while (!processor->enqueueIo(nullptr, setup))
     {
         Perf::getSimpleCounter(simpleCounters[SQ_RING_OVERFLOW], processor->number).increment();
-        yield();
+        if (getCurrentFiber()->isProxyFiber && submitterThread)
+        {
+            processor->submitIo(true);
+        }
+        else
+        {
+            yield();
+        }
     }
 
     // If we enqueued to a ring runFiber does not submit, force-submit, or have its scheduler thread do it. See enqueueIo.

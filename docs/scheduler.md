@@ -23,7 +23,7 @@ Within the active set, load concentrates on a processor prefix sized to demand -
 `FiberScheduler` runs one scheduler thread per active CPU, each owning:
 
 - An io_uring ring (256 entries by default, `Options::ioUringQueueSize`) for async IO
-- An eventfd that wakes the thread for sleep and cancel requests and at stop
+- An eventfd that wakes the thread for sleep and cancel requests, for wakeups and submit requests from threads outside of the scheduler, and at stop
 - A per-CPU ready queue (`BoundedQueue`) of runnable fibers
 - A sleep tree (`SleepTree`) ordered by TSC deadline
 - A sleep inbox and cancel inbox (`LockFreeStack`) for lock-free handoff
@@ -36,7 +36,7 @@ If the own CPU has nothing to do, `runStealLoop` is attempted next. If all three
 
 When idle, `parkThread` calls `io_uring_enter2` with a `waitNs` timeout. Only a processor right of the standby that has ramped to `Options::maxWaitNs`, with no pending SQEs and no sleep deadline bounding the park, parks with no timeout; the standby and every other park stay timed. A fiber woken from another CPU rings the target's doorbell: the waker fills an `IORING_OP_MSG_RING` SQE on its own ring that posts a CQE straight into the target's ring and wakes its `io_uring_enter2` (`postWakeup`). A sleep or cancel request and the stop write the eventfd instead, which is polled persistently in the ring (`IORING_POLL_ADD_MULTI`) and also produces a CQE (`wakeThread`). So does every wakeup from a thread outside of the scheduler.
 
-**Only scheduler and worker threads submit a ring.** The kernel ties a pending operation to the thread that submitted it, and once that thread exits the operation fails with `ECANCELED`. A submit takes everything that is queued on the ring, also the operations of fibers, so a thread-pool worker that woke a fiber and then exited would break unrelated reads. Such a thread queues its operation and calls `requestSubmit`, which sets `submitRequested` and wakes the processor's scheduler thread; the next service pass submits. A completion callback also has no fiber, but it runs on a scheduler or worker thread, so it submits itself: its thread could not serve a request before the callback returns. `submitIoLocked` asserts the rule.
+**Only scheduler and worker threads submit a ring.** The kernel ties a pending operation to the thread that submitted it, and once that thread exits the operation fails with `ECANCELED`. A submit takes everything that is queued on the ring, also the operations of fibers, so a thread-pool worker that woke a fiber and then exited would break unrelated reads. Such a thread queues its operation and calls `requestSubmit`, which sets `submitRequested` and wakes the processor's scheduler thread; the next service pass submits. A completion callback also has no fiber, but it runs on a scheduler or worker thread, so it submits itself, also when it finds the ring full of operations that other threads queued: its thread could not serve a request before the callback returns. `submitIoLocked` asserts the rule.
 
 ---
 
@@ -129,7 +129,7 @@ All sleep deadlines are in TSC cycles. `Tsc::getCycles()` is `rdtsc` / `cntvct_e
 
 ## Async IO
 
-Each of `read`, `write`, and `poll` has two overloads: a blocking form that submits an io_uring SQE and suspends the fiber until completion, and an async form that submits the SQE and returns immediately with an `IoFuture*` the caller waits on separately. `handleCompletionQueue` processes CQEs, extracts the `IoFuture*` from the CQE user data, and calls `future->set()` to wake the waiting fiber. The SQE lands in the ring of the caller's CPU: `runFiber` submits the ring of the fiber's own processor once the fiber suspends, and an SQE in any other ring - a proxy fiber's, or one a worker thread fills in the ring of the CPU it runs on - is submitted at once, since a processor parked outside the prefix never returns to submit it.
+Each of `read`, `write`, and `poll` has two overloads: a blocking form that submits an io_uring SQE and suspends the fiber until completion, and an async form that submits the SQE and returns immediately with an `IoFuture*` the caller waits on separately. `handleCompletionQueue` processes CQEs, extracts the `IoFuture*` from the CQE user data, and calls `future->set()` to wake the waiting fiber. The SQE lands in the ring of the caller's CPU: `runFiber` submits the ring of the fiber's own processor once the fiber suspends, and an SQE in any other ring - one a completion callback queues, or one a worker thread fills in the ring of the CPU it runs on - is submitted at once, since a processor parked outside the prefix never returns to submit it. A thread outside of the scheduler does not submit: it asks the scheduler thread of that ring to do it (see Scheduler Loop).
 
 ### Registered (fixed) buffers
 
