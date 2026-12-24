@@ -116,13 +116,25 @@ void printSchedulerLatency() noexcept
     printf("  }\n");
 }
 
-void enableTraceGroups(const char * names) noexcept
+int enableTraceGroups(const char * names) noexcept
 {
+    if (!silk::Tracer::COMPILED)
+    {
+        SILK_ERROR("could not enable trace groups '%s': the trace probes are compiled out (configure --no-trace)", names);
+        return EINVAL;
+    }
+
     silk::Error error;
     uint64_t mask;
     int r = silk::Tracer::parseGroups(names, &mask, &error);
-    SILK_ASSERT(!r, "invalid trace groups '%s': %s", names, error.format().data());
+    if (r)
+    {
+        SILK_ERROR("r=%d invalid trace groups '%s': %s", r, names, error.format().data());
+        return r;
+    }
+
     silk::Tracer::setGroups(mask);
+    return 0;
 }
 
 int writeTraceDump(const char * path) noexcept

@@ -21,6 +21,9 @@ public:
     static void setFiberName(FiberId fiberId, std::string_view name) noexcept;
 };
 
+namespace detail
+{
+
 /** FiberId as a trace event argument: the readout prints it as cpu:counter and joins it to the fiber's runs. */
 template <>
 struct TraceArg<FiberId>
@@ -42,5 +45,7 @@ inline uint64_t TraceArg<FiberId>::encode(FiberId fiberId) noexcept
 {
     return fiberId.raw;
 }
+
+} // namespace detail
 
 } // namespace silk

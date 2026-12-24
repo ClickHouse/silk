@@ -76,7 +76,7 @@ SILK_TRACE_ENUM(TraceGrowRefusal, PACE, RACE)
     EVENT(Sweep,                SCHED, (TraceProcessor, TraceSweepHit), ("neighbor", "hit")) \
     EVENT(WindowVerdict,        WIDTH, (uint16_t, uint16_t, uint64_t, uint64_t, uint64_t, uint32_t, uint32_t, TraceWidthAction, uint16_t), \
                                    ("prefixIndex", "width", "reward", "waste", "backlog", "peakDispatched", "lowWindows", "action", "target")) \
-    EVENT(Grow,                 WIDTH, (uint16_t, TraceProcessor, TraceGrowDoor), ("from", "producer", "door")) \
+    EVENT(Grow,                 WIDTH, (uint16_t, TraceProcessor, TraceProcessor, TraceGrowDoor), ("from", "producer", "started", "door")) \
     EVENT(GrowRefused,          WIDTH, (TraceProcessor, TraceGrowRefusal), ("producer", "reason")) \
     EVENT(Shrink,               WIDTH, (uint16_t, uint16_t, TraceProcessor), ("from", "to", "processor"))
 // clang-format on

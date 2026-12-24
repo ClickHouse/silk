@@ -115,7 +115,13 @@ int main(int argc, char ** argv)
     silk::FiberScheduler::initialize(&options);
     if (!traceGroups.empty())
     {
-        enableTraceGroups(traceGroups.c_str());
+        int r = enableTraceGroups(traceGroups.c_str());
+        if (r)
+        {
+            silk::FiberScheduler::destroy();
+            silk::destroy();
+            return 1;
+        }
     }
 
     executor.execute(pipeline.get());

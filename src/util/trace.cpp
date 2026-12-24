@@ -4,6 +4,7 @@
 #include <silk/util/scope-guard.h>
 
 #include <algorithm>
+#include <bit>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
@@ -49,7 +50,7 @@ static constexpr uint16_t TRACER_PAGE = 0xF000;
 struct TraceThreadState
 {
     /** Bound buffer; null when none was free. */
-    TraceBuffer * buffer = nullptr;
+    detail::TraceBuffer * buffer = nullptr;
     /** Tracer generation the binding belongs to; zero = unbound. */
     uint64_t generation = 0;
 };
@@ -70,7 +71,7 @@ TraceThreadSlot::~TraceThreadSlot() noexcept
 }
 
 // Always recorded: the readout splits a reused buffer between its owners at this record.
-static void writeThreadAttach(int32_t threadId, uint16_t processorNumber, TraceThreadKind kind) noexcept
+static void writeThreadAttach(int32_t threadId, uint16_t processorNumber, detail::TraceThreadKind kind) noexcept
 {
     Trace::ThreadAttach::write(Tsc::getCycles(), threadId, processorNumber, static_cast<TraceThreadKindArg>(kind));
 }
@@ -91,9 +92,9 @@ struct TraceFileHeader
     /** TSC frequency in Hz. */
     uint64_t tscFrequency = 0;
     /** Clock sample taken at initialize. */
-    TraceClockAnchor initializeAnchor;
+    detail::TraceClockAnchor initializeAnchor;
     /** Clock sample taken at the dump. */
-    TraceClockAnchor dumpAnchor;
+    detail::TraceClockAnchor dumpAnchor;
     /** Run-time address of Tracer::dump(int, Error *); the readout subtracts its link-time address to symbolize pointers. */
     uint64_t anchorAddress = 0;
 };
@@ -113,7 +114,7 @@ struct TraceFileBuffer
     int32_t threadId = 0;
     /** Processor number of a scheduler thread. */
     uint16_t processorNumber = 0;
-    /** TraceThreadKind of the current owner. */
+    /** detail::TraceThreadKind of the current owner. */
     uint8_t threadKind = 0;
     /** Padding. */
     uint8_t reserved = 0;
@@ -146,6 +147,13 @@ static void flushDumpStream(TraceDumpStream * stream) noexcept
             }
             continue;
         }
+
+        // A write that takes nothing would repeat forever.
+        if (!written)
+        {
+            stream->r = EIO;
+            continue;
+        }
         offset += written;
     }
     stream->size = 0;
@@ -154,6 +162,7 @@ static void flushDumpStream(TraceDumpStream * stream) noexcept
 static void writeDumpBytes(TraceDumpStream * stream, const void * bytes, uint64_t size) noexcept
 {
     const char * source = static_cast<const char *>(bytes);
+
     while (size)
     {
         if (stream->size == sizeof(stream->data))
@@ -190,7 +199,7 @@ struct TraceDumpConfig
     /** Head of the provider list; the dump writes the schemas of these providers only. */
     const TraceProvider * providers = nullptr;
     /** The retained history, oldest first. */
-    TraceMaskChange changes[TraceState::MASK_HISTORY_SIZE];
+    detail::TraceMaskChange changes[detail::TraceState::MASK_HISTORY_SIZE];
     /** Entries in changes. */
     uint32_t changeCount = 0;
     /** Ids of the events switched off. */
@@ -203,6 +212,10 @@ struct TraceDumpConfig
     uint64_t captureStartCycles = 0;
     /** TSC cycles of the copy. */
     uint64_t snapshotCycles = 0;
+    /** True when older changes than changes holds were dropped. */
+    bool changesLost = false;
+    /** Threads that found no free external buffer up to the copy. */
+    uint64_t missingBufferCount = 0;
 };
 
 static bool isDumpDisabled(const TraceDumpConfig & config, uint16_t eventId) noexcept
@@ -236,7 +249,7 @@ static void writeDumpSchema(TraceDumpStream * stream, const TraceProvider * prov
 
     for (uint32_t i = 0; i < provider->eventCount; ++i)
     {
-        const TraceEventInfo & event = provider->events[i];
+        const detail::TraceEventInfo & event = provider->events[i];
         writeDumpText(stream, "event");
         writeDumpNumber(stream, event.id);
         writeDumpText(stream, " ");
@@ -246,19 +259,20 @@ static void writeDumpSchema(TraceDumpStream * stream, const TraceProvider * prov
         writeDumpNumber(stream, event.argCount);
         writeDumpText(stream, "\n");
 
-        for (uint32_t j = 0; j < event.argCount; ++j)
+        for (uint32_t argIndex = 0; argIndex < event.argCount; ++argIndex)
         {
-            const TraceArgInfo & arg = event.args[j];
+            const detail::TraceArgInfo & arg = event.args[argIndex];
             writeDumpText(stream, "arg ");
             writeDumpText(stream, arg.name);
             writeDumpNumber(stream, uint32_t(arg.type));
             writeDumpNumber(stream, arg.lane);
             writeDumpNumber(stream, arg.shift);
             writeDumpNumber(stream, arg.bits);
-            for (uint32_t k = 0; k < arg.enumCount; ++k)
+
+            for (uint32_t enumIndex = 0; enumIndex < arg.enumCount; ++enumIndex)
             {
-                writeDumpText(stream, k ? "," : " ");
-                writeDumpText(stream, arg.enumNames[k]);
+                writeDumpText(stream, enumIndex ? "," : " ");
+                writeDumpText(stream, arg.enumNames[enumIndex]);
             }
             writeDumpText(stream, "\n");
         }
@@ -272,7 +286,7 @@ static void writeDumpSchema(TraceDumpStream * stream, const TraceProvider * prov
     }
 }
 
-static void writeDumpBuffer(TraceDumpStream * stream, const TraceBuffer * buffer, const TraceFileBuffer & header) noexcept
+static void writeDumpBuffer(TraceDumpStream * stream, const detail::TraceBuffer * buffer, const TraceFileBuffer & header) noexcept
 {
     writeDumpBytes(stream, &header, sizeof(TraceFileBuffer));
 
@@ -281,16 +295,17 @@ static void writeDumpBuffer(TraceDumpStream * stream, const TraceBuffer * buffer
     uint64_t endIndex = header.firstIndex + header.slotCount;
     for (uint64_t index = header.firstIndex; index < endIndex; ++index)
     {
-        uint64_t * slot = &buffer->words[(index & buffer->slotMask) * TraceBuffer::SLOT_WORDS];
-        uint64_t words[TraceBuffer::SLOT_WORDS];
-        for (uint32_t i = 0; i < TraceBuffer::SLOT_WORDS; ++i)
+        uint64_t * slot = &buffer->words[(index & buffer->slotMask) * detail::TraceBuffer::SLOT_WORDS];
+        uint64_t words[detail::TraceBuffer::SLOT_WORDS];
+
+        for (uint32_t i = 0; i < detail::TraceBuffer::SLOT_WORDS; ++i)
         {
             words[i] = std::atomic_ref<uint64_t>(slot[i]).load(std::memory_order_relaxed);
         }
         writeDumpBytes(stream, words, sizeof(words));
     }
 
-    // Pairs with the release fence in TraceBuffer::write: a copied word of a record written during the copy
+    // Pairs with the release fence in detail::TraceBuffer::write: a copied word of a record written during the copy
     // makes that record's claim visible here, and the claim cuts every slot it may have overwritten.
     std::atomic_thread_fence(std::memory_order_acquire);
     uint64_t claimedIndex = buffer->claimIndex.load(std::memory_order_relaxed);
@@ -304,11 +319,12 @@ static void writeDumpBuffer(TraceDumpStream * stream, const TraceBuffer * buffer
 // Tracer.
 //
 
-static void unmapBuffers(TraceBuffer * buffers, uint32_t count, TraceMemoryCallback * accountUnmapped) noexcept
+static void unmapBuffers(detail::TraceBuffer * buffers, uint32_t count, TraceMemoryCallback * accountUnmapped) noexcept
 {
     for (uint32_t i = 0; i < count; ++i)
     {
-        uint64_t bytes = (buffers[i].slotMask + 1) * TraceBuffer::SLOT_WORDS * sizeof(uint64_t);
+        uint64_t bytes = (buffers[i].slotMask + 1) * detail::TraceBuffer::SLOT_WORDS * sizeof(uint64_t);
+
         if (accountUnmapped)
         {
             accountUnmapped(buffers[i].words, bytes);
@@ -322,13 +338,14 @@ int Tracer::initialize(const Options & options, Error * error) noexcept
     SILK_ASSERT(!state.buffers, "the tracer is already initialized");
 
     uint32_t count = options.schedulerBuffers + options.workerBuffers + options.externalBuffers;
-    TraceBuffer * buffers = new (std::nothrow) TraceBuffer[count];
+    detail::TraceBuffer * buffers = new (std::nothrow) detail::TraceBuffer[count];
     SILK_CHECK_BOOL(buffers, ENOMEM, error, "could not allocate %u trace buffers", count);
 
     // Anonymous zero pages: a ring costs memory only as its owner writes it, on the owner's NUMA node.
     for (uint32_t i = 0; i < count; ++i)
     {
         uint32_t requested = options.externalSlots;
+
         if (i < options.schedulerBuffers)
         {
             requested = options.schedulerSlots;
@@ -339,7 +356,7 @@ int Tracer::initialize(const Options & options, Error * error) noexcept
         }
 
         uint64_t slots = std::bit_ceil(std::max<uint64_t>(requested, 16));
-        uint64_t bytes = slots * TraceBuffer::SLOT_WORDS * sizeof(uint64_t);
+        uint64_t bytes = slots * detail::TraceBuffer::SLOT_WORDS * sizeof(uint64_t);
         void * memory = ::mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
         if (memory == MAP_FAILED)
         {
@@ -355,12 +372,13 @@ int Tracer::initialize(const Options & options, Error * error) noexcept
         }
 
         // Starts the lifetime of the words without touching the zero pages.
-        buffers[i].words = new (memory) uint64_t[slots * TraceBuffer::SLOT_WORDS];
+        buffers[i].words = new (memory) uint64_t[slots * detail::TraceBuffer::SLOT_WORDS];
         buffers[i].slotMask = slots - 1;
     }
 
     {
         std::lock_guard lock(state.poolLock);
+
         for (uint32_t i = options.schedulerBuffers + options.workerBuffers; i < count; ++i)
         {
             buffers[i].nextFree = state.freeBuffers;
@@ -382,6 +400,15 @@ int Tracer::initialize(const Options & options, Error * error) noexcept
         state.tscFrequency = Tsc::getFrequency();
         state.maskChangeCount = 0;
         state.captureStartCycles = 0;
+
+        // Every event starts on in each tracer lifetime.
+        for (TraceProvider * provider = state.providers.load(std::memory_order_relaxed); provider; provider = provider->next)
+        {
+            for (uint32_t word = 0; word <= provider->eventCount / 64; ++word)
+            {
+                provider->disabledEvents[word].store(0, std::memory_order_relaxed);
+            }
+        }
     }
 
     int r = registerSilkProvider(&Trace::provider, error);
@@ -397,11 +424,12 @@ void Tracer::destroy() noexcept
 
     // Retire the pool under the lock: a thread returning its buffer either finished before, or sees the new
     // generation. The callbacks and the unmapping run after the lock is released.
-    TraceBuffer * buffers = nullptr;
+    detail::TraceBuffer * buffers = nullptr;
     uint32_t count = 0;
     TraceMemoryCallback * accountUnmapped = nullptr;
     {
         std::lock_guard lock(state.poolLock);
+
         if (!state.buffers)
         {
             return;
@@ -448,18 +476,19 @@ void Tracer::changeGroups(uint64_t setMask, uint64_t clearMask, bool startsCaptu
     std::lock_guard lock(state.providerLock);
     uint64_t groupMask = (state.groupMask.load(std::memory_order_relaxed) & ~clearMask) | setMask;
     uint64_t cycles = Tsc::getCycles();
+
     if (startsCapture)
     {
         state.captureStartCycles = cycles;
     }
 
-    recordChange(cycles, groupMask, TraceChangeKind::GROUPS, 0);
+    recordChange(cycles, groupMask, detail::TraceChangeKind::GROUPS, 0);
     state.groupMask.store(groupMask, std::memory_order_relaxed);
 }
 
-void Tracer::recordChange(uint64_t cycles, uint64_t groupMask, TraceChangeKind kind, uint16_t eventId) noexcept
+void Tracer::recordChange(uint64_t cycles, uint64_t groupMask, detail::TraceChangeKind kind, uint16_t eventId) noexcept
 {
-    TraceMaskChange & change = state.maskHistory[state.maskChangeCount % TraceState::MASK_HISTORY_SIZE];
+    detail::TraceMaskChange & change = state.maskHistory[state.maskChangeCount % detail::TraceState::MASK_HISTORY_SIZE];
     change.cycles = cycles;
     change.groupMask = groupMask;
     change.eventId = eventId;
@@ -475,17 +504,19 @@ static bool isNameEqual(const char * name, std::string_view other) noexcept
 int Tracer::parseGroups(std::string_view names, uint64_t * groupMask, Error * error) noexcept
 {
     uint64_t mask = 0;
+
     while (!names.empty())
     {
         size_t comma = names.find(',');
         std::string_view name = names.substr(0, comma);
         names = comma == std::string_view::npos ? std::string_view() : names.substr(comma + 1);
+
         if (name.empty())
         {
             continue;
         }
 
-        if (name == "all")
+        if (isNameEqual("all", name))
         {
             mask = UINT64_MAX;
             continue;
@@ -511,10 +542,11 @@ int Tracer::parseGroups(std::string_view names, uint64_t * groupMask, Error * er
                 name.size() < sizeof(number), EINVAL, error, "could not parse trace group '%.*s'", int(name.size()), name.data());
             memcpy(number, name.data(), name.size());
 
-            char * end = nullptr;
+            // strtoull also takes a sign and leading spaces; a mask starts with a digit.
+            char * end;
             errno = 0;
             uint64_t value = strtoull(number, &end, 0);
-            bool parsed = errno == 0 && end != number && !*end;
+            bool parsed = number[0] >= '0' && number[0] <= '9' && errno == 0 && !*end;
             SILK_CHECK_BOOL(
                 parsed,
                 EINVAL,
@@ -530,55 +562,6 @@ int Tracer::parseGroups(std::string_view names, uint64_t * groupMask, Error * er
     return 0;
 }
 
-bool Tracer::switchEvents(std::string_view name, bool enabled, bool apply, uint64_t cycles) noexcept
-{
-    std::string_view providerName;
-    std::string_view eventName = name;
-    size_t dot = name.find('.');
-    if (dot != std::string_view::npos)
-    {
-        providerName = name.substr(0, dot);
-        eventName = name.substr(dot + 1);
-    }
-
-    bool found = false;
-    for (TraceProvider * provider = state.providers.load(std::memory_order_relaxed); provider; provider = provider->next)
-    {
-        // The tracer's own ThreadAttach marks buffer owners and is always recorded.
-        if (provider == &Trace::provider || (!providerName.empty() && !isNameEqual(provider->name, providerName)))
-        {
-            continue;
-        }
-
-        for (uint32_t i = 0; i < provider->eventCount; ++i)
-        {
-            if (name != "all" && !isNameEqual(provider->events[i].name, eventName))
-            {
-                continue;
-            }
-
-            found = true;
-            if (!apply)
-            {
-                continue;
-            }
-
-            uint64_t bit = uint64_t(1) << (i % 64);
-            uint64_t previous = enabled ? provider->disabledEvents[i / 64].fetch_and(~bit, std::memory_order_relaxed)
-                                        : provider->disabledEvents[i / 64].fetch_or(bit, std::memory_order_relaxed);
-            if (bool(previous & bit) == enabled)
-            {
-                recordChange(
-                    cycles,
-                    state.groupMask.load(std::memory_order_relaxed),
-                    enabled ? TraceChangeKind::EVENT_ON : TraceChangeKind::EVENT_OFF,
-                    provider->events[i].id);
-            }
-        }
-    }
-    return found;
-}
-
 int Tracer::setEvents(std::string_view names, bool enabled, Error * error) noexcept
 {
     std::lock_guard lock(state.providerLock);
@@ -589,6 +572,7 @@ int Tracer::setEvents(std::string_view names, bool enabled, Error * error) noexc
         size_t comma = rest.find(',');
         std::string_view name = rest.substr(0, comma);
         rest = comma == std::string_view::npos ? std::string_view() : rest.substr(comma + 1);
+
         if (!name.empty())
         {
             SILK_CHECK_BOOL(
@@ -597,14 +581,161 @@ int Tracer::setEvents(std::string_view names, bool enabled, Error * error) noexc
     }
 
     uint64_t cycles = Tsc::getCycles();
+
     for (std::string_view rest = names; !rest.empty();)
     {
         size_t comma = rest.find(',');
         std::string_view name = rest.substr(0, comma);
         rest = comma == std::string_view::npos ? std::string_view() : rest.substr(comma + 1);
+
         if (!name.empty())
         {
             switchEvents(name, enabled, true, cycles);
+        }
+    }
+    return 0;
+}
+
+bool Tracer::switchEvents(std::string_view name, bool enabled, bool apply, uint64_t cycles) noexcept
+{
+    std::string_view providerName;
+    std::string_view eventName = name;
+    size_t dot = name.find('.');
+    if (dot != std::string_view::npos)
+    {
+        providerName = name.substr(0, dot);
+        eventName = name.substr(dot + 1);
+        if (providerName.empty() || eventName.empty())
+        {
+            return false;
+        }
+    }
+
+    // "all" matches even when no provider has events yet.
+    bool all = isNameEqual("all", eventName);
+    bool found = all && providerName.empty();
+    uint64_t groupMask = state.groupMask.load(std::memory_order_relaxed);
+
+    for (TraceProvider * provider = state.providers.load(std::memory_order_relaxed); provider; provider = provider->next)
+    {
+        // The tracer's own ThreadAttach marks buffer owners and is always recorded.
+        if (provider == &Trace::provider || (!providerName.empty() && !isNameEqual(provider->name, providerName)))
+        {
+            continue;
+        }
+
+        for (uint32_t i = 0; i < provider->eventCount; ++i)
+        {
+            if (!all && !isNameEqual(provider->events[i].name, eventName))
+            {
+                continue;
+            }
+
+            found = true;
+
+            if (!apply)
+            {
+                continue;
+            }
+
+            uint64_t bit = uint64_t(1) << (i % 64);
+            uint64_t previous;
+
+            if (enabled)
+            {
+                previous = provider->disabledEvents[i / 64].fetch_and(~bit, std::memory_order_relaxed);
+            }
+            else
+            {
+                previous = provider->disabledEvents[i / 64].fetch_or(bit, std::memory_order_relaxed);
+            }
+
+            if (bool(previous & bit) == enabled)
+            {
+                recordChange(
+                    cycles,
+                    groupMask,
+                    enabled ? detail::TraceChangeKind::EVENT_ON : detail::TraceChangeKind::EVENT_OFF,
+                    provider->events[i].id);
+            }
+        }
+    }
+    return found;
+}
+
+// True for a name the dump schema and the readout can carry: letters, digits and underscores.
+static bool isIdentifier(const char * name) noexcept
+{
+    if (!name || !*name)
+    {
+        return false;
+    }
+
+    for (const char * character = name; *character; ++character)
+    {
+        bool allowed = (*character >= 'a' && *character <= 'z') || (*character >= 'A' && *character <= 'Z')
+            || (*character >= '0' && *character <= '9') || *character == '_';
+
+        if (!allowed)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+// True for an enumerator name: printable, with no space or comma, the separators of the dump schema.
+static bool isEnumeratorName(const char * name) noexcept
+{
+    if (!name || !*name)
+    {
+        return false;
+    }
+
+    for (const char * character = name; *character; ++character)
+    {
+        if (*character <= ' ' || *character > '~' || *character == ',')
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Check the names of a provider, its groups, events, arguments and enumerators; EINVAL names the first bad one.
+static int checkProviderNames(const TraceProvider * provider, Error * error) noexcept
+{
+    SILK_CHECK_BOOL(isIdentifier(provider->name), EINVAL, error, "the provider name must be letters, digits and underscores");
+
+    for (uint32_t i = 0; i < provider->groupCount; ++i)
+    {
+        const char * name = provider->groups[i].name;
+        SILK_CHECK_BOOL(isIdentifier(name) && !isNameEqual("all", name), EINVAL, error, "bad group name '%s'", name ? name : "");
+    }
+
+    for (uint32_t i = 0; i < provider->eventCount; ++i)
+    {
+        const detail::TraceEventInfo & event = provider->events[i];
+        SILK_CHECK_BOOL(isIdentifier(event.name), EINVAL, error, "bad event name '%s'", event.name ? event.name : "");
+
+        for (uint32_t argIndex = 0; argIndex < event.argCount; ++argIndex)
+        {
+            const detail::TraceArgInfo & arg = event.args[argIndex];
+            SILK_CHECK_BOOL(
+                isIdentifier(arg.name), EINVAL, error, "event %s has a bad argument name '%s'", event.name, arg.name ? arg.name : "");
+
+            for (uint32_t enumIndex = 0; enumIndex < arg.enumCount; ++enumIndex)
+            {
+                const char * enumerator = arg.enumNames[enumIndex];
+                SILK_CHECK_BOOL(
+                    isEnumeratorName(enumerator),
+                    EINVAL,
+                    error,
+                    "argument %s of event %s has a bad enumerator name '%s'",
+                    arg.name,
+                    event.name,
+                    enumerator ? enumerator : "");
+            }
         }
     }
     return 0;
@@ -650,6 +781,9 @@ int Tracer::addProvider(TraceProvider * provider, bool silkProvider, Error * err
         provider->name,
         page);
 
+    int r = checkProviderNames(provider, error);
+    SILK_CHECK_ERROR(r, error, "could not register trace provider %s", provider->name);
+
     for (uint32_t i = 0; i < provider->groupCount; ++i)
     {
         uint8_t bit = provider->groups[i].bit;
@@ -661,16 +795,34 @@ int Tracer::addProvider(TraceProvider * provider, bool silkProvider, Error * err
             provider->name,
             bit);
 
-        for (uint32_t j = 0; j < i; ++j)
+        for (uint32_t earlier = 0; earlier < i; ++earlier)
         {
             SILK_CHECK_BOOL(
-                bit != provider->groups[j].bit && !isNameEqual(provider->groups[i].name, provider->groups[j].name),
+                bit != provider->groups[earlier].bit && !isNameEqual(provider->groups[i].name, provider->groups[earlier].name),
                 EINVAL,
                 error,
                 "could not register trace provider %s: group %s is declared twice",
                 provider->name,
                 provider->groups[i].name);
         }
+    }
+
+    for (uint32_t i = 0; i < provider->eventCount; ++i)
+    {
+        bool declared = false;
+        for (uint32_t group = 0; group < provider->groupCount && !declared; ++group)
+        {
+            declared = provider->events[i].group == provider->groups[group].bit;
+        }
+
+        SILK_CHECK_BOOL(
+            declared,
+            EINVAL,
+            error,
+            "could not register trace provider %s: event %s uses a group bit %u the provider does not declare",
+            provider->name,
+            provider->events[i].name,
+            provider->events[i].group);
     }
 
     for (TraceProvider * other = head; other; other = other->next)
@@ -683,13 +835,20 @@ int Tracer::addProvider(TraceProvider * provider, bool silkProvider, Error * err
             provider->name,
             page,
             other->name);
+        SILK_CHECK_BOOL(
+            !isNameEqual(other->name, provider->name),
+            EEXIST,
+            error,
+            "could not register trace provider %s: the name is taken",
+            provider->name);
 
         for (uint32_t i = 0; i < provider->groupCount; ++i)
         {
-            for (uint32_t j = 0; j < other->groupCount; ++j)
+            for (uint32_t otherGroup = 0; otherGroup < other->groupCount; ++otherGroup)
             {
                 SILK_CHECK_BOOL(
-                    provider->groups[i].bit != other->groups[j].bit && !isNameEqual(provider->groups[i].name, other->groups[j].name),
+                    provider->groups[i].bit != other->groups[otherGroup].bit
+                        && !isNameEqual(provider->groups[i].name, other->groups[otherGroup].name),
                     EEXIST,
                     error,
                     "could not register trace provider %s: group %s (bit %u) clashes with a group of %s",
@@ -706,29 +865,35 @@ int Tracer::addProvider(TraceProvider * provider, bool silkProvider, Error * err
     return 0;
 }
 
-void Tracer::attachThread(TraceThreadKind kind, uint16_t index) noexcept
+void Tracer::attachThread(detail::TraceThreadKind kind, uint16_t index) noexcept
 {
     // A thread that emitted events before its attach holds an external buffer; return it.
     detachThread();
 
     int32_t threadId = getThreadId();
-    uint16_t processorNumber = kind == TraceThreadKind::SCHEDULER ? index : kInvalidProcessorNumber;
+    uint16_t processorNumber = kind == detail::TraceThreadKind::SCHEDULER ? index : kInvalidProcessorNumber;
     {
         // Checked and bound in one section, so destroy cannot retire the pool in between.
         std::lock_guard lock(state.poolLock);
+
         if (!state.buffers)
         {
             return;
         }
 
         SILK_ASSERT(
-            kind == TraceThreadKind::SCHEDULER || kind == TraceThreadKind::WORKER,
+            kind == detail::TraceThreadKind::SCHEDULER || kind == detail::TraceThreadKind::WORKER,
             "only scheduler and worker threads have reserved buffers");
-        uint32_t limit = kind == TraceThreadKind::SCHEDULER ? state.schedulerBuffers : state.workerBuffers;
-        SILK_ASSERT(index < limit, "no reserved trace buffer %u for this thread kind", index);
 
-        TraceBuffer * buffer = &state.buffers[kind == TraceThreadKind::SCHEDULER ? index : state.schedulerBuffers + index];
-        SILK_ASSERT(buffer->threadKind == TraceThreadKind::NONE, "reserved trace buffer %u is already bound", index);
+        // A tracer the application initialized may reserve fewer buffers; the thread then takes an external one.
+        uint32_t limit = kind == detail::TraceThreadKind::SCHEDULER ? state.schedulerBuffers : state.workerBuffers;
+        if (index >= limit)
+        {
+            return;
+        }
+
+        detail::TraceBuffer * buffer = &state.buffers[kind == detail::TraceThreadKind::SCHEDULER ? index : state.schedulerBuffers + index];
+        SILK_ASSERT(!buffer->bound, "reserved trace buffer %u is already bound", index);
         bindBuffer(buffer, kind, processorNumber, threadId);
     }
 
@@ -737,8 +902,9 @@ void Tracer::attachThread(TraceThreadKind kind, uint16_t index) noexcept
 
 void Tracer::detachThread() noexcept
 {
-    TraceBuffer * buffer = std::exchange(threadState.buffer, nullptr);
+    detail::TraceBuffer * buffer = std::exchange(threadState.buffer, nullptr);
     uint64_t generation = std::exchange(threadState.generation, 0);
+
     if (!buffer)
     {
         return;
@@ -747,39 +913,44 @@ void Tracer::detachThread() noexcept
     // The generation is checked under the pool lock that destroy holds, so a buffer is never returned to a
     // freed pool.
     std::lock_guard lock(state.poolLock);
-    if (generation != state.generation.load(std::memory_order_relaxed))
+    uint64_t currentGeneration = state.generation.load(std::memory_order_relaxed);
+
+    if (generation != currentGeneration)
     {
         return;
     }
 
-    buffer->threadId = 0;
-    if (buffer->threadKind == TraceThreadKind::EXTERNAL)
+    // The owner fields stay until the next bind, so the records of an owner that exited keep their owner.
+    buffer->bound = false;
+
+    if (buffer->threadKind == detail::TraceThreadKind::EXTERNAL)
     {
         buffer->nextFree = state.freeBuffers;
         state.freeBuffers = buffer;
     }
-    buffer->threadKind = TraceThreadKind::NONE;
 }
 
 // Out of line, so the thread-local address is computed anew at each event and never kept across a suspension.
-__attribute__((noinline)) TraceBuffer * Tracer::getThreadBuffer() noexcept
+__attribute__((noinline)) detail::TraceBuffer * Tracer::getThreadBuffer() noexcept
 {
-    if (threadState.generation != state.generation.load(std::memory_order_relaxed)) [[unlikely]]
+    uint64_t generation = state.generation.load(std::memory_order_relaxed);
+    if (threadState.generation != generation) [[unlikely]]
     {
         return attachExternalThread();
     }
     return threadState.buffer;
 }
 
-TraceBuffer * Tracer::attachExternalThread() noexcept
+detail::TraceBuffer * Tracer::attachExternalThread() noexcept
 {
     static thread_local TraceThreadSlot threadSlot;
     SILK_UNUSED(threadSlot);
 
     int32_t threadId = getThreadId();
-    TraceBuffer * buffer = nullptr;
+    detail::TraceBuffer * buffer = nullptr;
     {
         std::lock_guard lock(state.poolLock);
+
         if (!state.buffers)
         {
             return nullptr;
@@ -788,12 +959,13 @@ TraceBuffer * Tracer::attachExternalThread() noexcept
         buffer = state.freeBuffers;
         if (!buffer)
         {
-            threadState = TraceThreadState{nullptr, state.generation.load(std::memory_order_relaxed)};
+            uint64_t generation = state.generation.load(std::memory_order_relaxed);
+            threadState = TraceThreadState{nullptr, generation};
         }
         else
         {
             state.freeBuffers = buffer->nextFree;
-            bindBuffer(buffer, TraceThreadKind::EXTERNAL, kInvalidProcessorNumber, threadId);
+            bindBuffer(buffer, detail::TraceThreadKind::EXTERNAL, kInvalidProcessorNumber, threadId);
         }
     }
 
@@ -803,20 +975,22 @@ TraceBuffer * Tracer::attachExternalThread() noexcept
         return nullptr;
     }
 
-    writeThreadAttach(threadId, kInvalidProcessorNumber, TraceThreadKind::EXTERNAL);
+    writeThreadAttach(threadId, kInvalidProcessorNumber, detail::TraceThreadKind::EXTERNAL);
     return buffer;
 }
 
-void Tracer::bindBuffer(TraceBuffer * buffer, TraceThreadKind kind, uint16_t processorNumber, int32_t threadId) noexcept
+void Tracer::bindBuffer(detail::TraceBuffer * buffer, detail::TraceThreadKind kind, uint16_t processorNumber, int32_t threadId) noexcept
 {
     buffer->ownerStartIndex = buffer->writeIndex.load(std::memory_order_relaxed);
     buffer->threadId = threadId;
     buffer->processorNumber = processorNumber;
     buffer->threadKind = kind;
-    threadState = TraceThreadState{buffer, state.generation.load(std::memory_order_relaxed)};
+    buffer->bound = true;
+    uint64_t generation = state.generation.load(std::memory_order_relaxed);
+    threadState = TraceThreadState{buffer, generation};
 }
 
-void Tracer::sampleClockAnchor(TraceClockAnchor * anchor) noexcept
+void Tracer::sampleClockAnchor(detail::TraceClockAnchor * anchor) noexcept
 {
     timespec monotonic;
     timespec realtime;
@@ -829,6 +1003,9 @@ void Tracer::sampleClockAnchor(TraceClockAnchor * anchor) noexcept
 
 int Tracer::dump(const char * path, Error * error) noexcept
 {
+    // Before the open, so a failed dump leaves an existing file as it was.
+    SILK_CHECK_BOOL(state.buffers, EINVAL, error, "could not dump the trace to %s: the tracer is not initialized", path);
+
     int fd = ::open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     if (fd < 0)
     {
@@ -862,16 +1039,23 @@ __attribute__((used)) int Tracer::dump(int fd, Error * error) noexcept
         header.tscFrequency = state.tscFrequency;
         header.initializeAnchor = state.initializeAnchor;
         config.providers = state.providers.load(std::memory_order_relaxed);
-        uint32_t first = state.maskChangeCount > TraceState::MASK_HISTORY_SIZE ? state.maskChangeCount - TraceState::MASK_HISTORY_SIZE : 0;
+        uint32_t first = state.maskChangeCount > detail::TraceState::MASK_HISTORY_SIZE
+            ? state.maskChangeCount - detail::TraceState::MASK_HISTORY_SIZE
+            : 0;
+
+        config.changesLost = first > 0;
+        config.missingBufferCount = state.missingBufferCount.load(std::memory_order_relaxed);
+
         for (uint32_t i = first; i < state.maskChangeCount; ++i)
         {
-            config.changes[config.changeCount++] = state.maskHistory[i % TraceState::MASK_HISTORY_SIZE];
+            config.changes[config.changeCount++] = state.maskHistory[i % detail::TraceState::MASK_HISTORY_SIZE];
         }
         for (const TraceProvider * provider = config.providers; provider; provider = provider->next)
         {
             for (uint32_t i = 0; i < provider->eventCount; ++i)
             {
-                if (!((provider->disabledEvents[i / 64].load(std::memory_order_relaxed) >> (i % 64)) & 1))
+                uint64_t disabledWord = provider->disabledEvents[i / 64].load(std::memory_order_relaxed);
+                if (!((disabledWord >> (i % 64)) & 1))
                 {
                     continue;
                 }
@@ -906,7 +1090,7 @@ __attribute__((used)) int Tracer::dump(int fd, Error * error) noexcept
     }
 
     // A history that lost its oldest entries starts with the group mask of the oldest one it kept.
-    if (config.changeCount && config.changes[0].kind != TraceChangeKind::GROUPS)
+    if (config.changeCount && config.changes[0].kind != detail::TraceChangeKind::GROUPS)
     {
         writeDumpText(&stream, "mask");
         writeDumpNumber(&stream, config.changes[0].cycles);
@@ -915,13 +1099,13 @@ __attribute__((used)) int Tracer::dump(int fd, Error * error) noexcept
     }
     for (uint32_t i = 0; i < config.changeCount; ++i)
     {
-        const TraceMaskChange & change = config.changes[i];
-        if (change.kind != TraceChangeKind::GROUPS)
+        const detail::TraceMaskChange & change = config.changes[i];
+        if (change.kind != detail::TraceChangeKind::GROUPS)
         {
             writeDumpText(&stream, "switch");
             writeDumpNumber(&stream, change.cycles);
             writeDumpNumber(&stream, change.eventId);
-            writeDumpNumber(&stream, uint32_t(change.kind == TraceChangeKind::EVENT_ON));
+            writeDumpNumber(&stream, uint32_t(change.kind == detail::TraceChangeKind::EVENT_ON));
         }
         else
         {
@@ -932,10 +1116,23 @@ __attribute__((used)) int Tracer::dump(int fd, Error * error) noexcept
         writeDumpText(&stream, "\n");
     }
 
+    // Changes older than the history and threads that found no free buffer leave gaps the readout must know of.
+    if (config.changesLost)
+    {
+        writeDumpText(&stream, "history-truncated\n");
+    }
+    if (config.missingBufferCount)
+    {
+        writeDumpText(&stream, "missing-buffers");
+        writeDumpNumber(&stream, config.missingBufferCount);
+        writeDumpText(&stream, "\n");
+    }
+
     // The configuration is known up to here; the readout treats the coverage after it as unknown.
     writeDumpText(&stream, "snapshot");
     writeDumpNumber(&stream, config.snapshotCycles);
     writeDumpText(&stream, "\n");
+
     if (config.captureStartCycles)
     {
         writeDumpText(&stream, "capture");
@@ -946,7 +1143,7 @@ __attribute__((used)) int Tracer::dump(int fd, Error * error) noexcept
 
     for (uint32_t i = 0; i < header.bufferCount; ++i)
     {
-        TraceBuffer * buffer = &state.buffers[i];
+        detail::TraceBuffer * buffer = &state.buffers[i];
         uint64_t capacity = buffer->slotMask + 1;
 
         // The owner and the end of its records together: a new owner binds under the same lock.

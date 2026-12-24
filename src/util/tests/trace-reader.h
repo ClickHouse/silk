@@ -24,13 +24,13 @@ struct TestRecord
     uint64_t cycles = 0;
     uint16_t eventId = 0;
     uint16_t cpu = 0;
-    uint64_t lanes[TRACE_LANE_COUNT] = {};
+    uint64_t lanes[detail::TRACE_LANE_COUNT] = {};
 };
 
 /** One decoded buffer of a dump. */
 struct TestBuffer
 {
-    TraceThreadKind kind = TraceThreadKind::NONE;
+    detail::TraceThreadKind kind = detail::TraceThreadKind::NONE;
     int32_t threadId = 0;
     uint64_t capacity = 0;
     uint32_t badRecords = 0;
@@ -72,8 +72,8 @@ inline TestDump dumpTrace()
     uint32_t version;
     uint32_t bufferCount;
     readExactly(fd, magic, sizeof(magic));
-    readExactly(fd, &version, sizeof(version));
-    readExactly(fd, &bufferCount, sizeof(bufferCount));
+    readExactly(fd, &version, sizeof(uint32_t));
+    readExactly(fd, &bufferCount, sizeof(uint32_t));
     SILK_ASSERT(!memcmp(magic, "SILKTRC", 8) && version == 1);
 
     // tscFrequency, two anchors of three words, anchorAddress.
@@ -84,10 +84,10 @@ inline TestDump dumpTrace()
     for (;;)
     {
         std::string line;
-        char c;
-        for (readExactly(fd, &c, 1); c != '\n'; readExactly(fd, &c, 1))
+        char character;
+        for (readExactly(fd, &character, 1); character != '\n'; readExactly(fd, &character, 1))
         {
-            line += c;
+            line += character;
         }
         result.schema += line + "\n";
         if (line == "end")
@@ -114,31 +114,31 @@ inline TestDump dumpTrace()
         uint8_t kind;
         uint8_t reserved;
         readExactly(fd, header, sizeof(header));
-        readExactly(fd, &threadId, sizeof(threadId));
-        readExactly(fd, &processorNumber, sizeof(processorNumber));
-        readExactly(fd, &kind, sizeof(kind));
-        readExactly(fd, &reserved, sizeof(reserved));
+        readExactly(fd, &threadId, sizeof(int32_t));
+        readExactly(fd, &processorNumber, sizeof(uint16_t));
+        readExactly(fd, &kind, sizeof(uint8_t));
+        readExactly(fd, &reserved, sizeof(uint8_t));
 
         uint64_t firstIndex = header[0];
         uint64_t slotCount = header[1];
-        std::vector<uint64_t> words(slotCount * TraceBuffer::SLOT_WORDS);
+        std::vector<uint64_t> words(slotCount * detail::TraceBuffer::SLOT_WORDS);
         readExactly(fd, words.data(), words.size() * sizeof(uint64_t));
         uint64_t validFromIndex;
-        readExactly(fd, &validFromIndex, sizeof(validFromIndex));
+        readExactly(fd, &validFromIndex, sizeof(uint64_t));
 
         TestBuffer buffer;
-        buffer.kind = static_cast<TraceThreadKind>(kind);
+        buffer.kind = static_cast<detail::TraceThreadKind>(kind);
         buffer.threadId = threadId;
         buffer.capacity = header[2];
         for (uint64_t slot = validFromIndex - firstIndex; slot < slotCount;)
         {
-            const uint64_t * word = &words[slot * TraceBuffer::SLOT_WORDS];
+            const uint64_t * word = &words[slot * detail::TraceBuffer::SLOT_WORDS];
             TestRecord record;
             record.index = firstIndex + slot;
             record.cycles = word[0];
             record.eventId = word[1] & 0xFFFF;
             record.cpu = (word[1] >> 16) & 0xFFFF;
-            if (record.eventId == TraceBuffer::CONTINUATION_ID)
+            if (record.eventId == detail::TraceBuffer::CONTINUATION_ID)
             {
                 ++slot;
                 continue;
@@ -151,7 +151,7 @@ inline TestDump dumpTrace()
             }
 
             // A two-slot record whose second slot is not a continuation is not a record.
-            if (slots == 2 && (word[5] & 0xFFFF) != TraceBuffer::CONTINUATION_ID)
+            if (slots == 2 && (word[5] & 0xFFFF) != detail::TraceBuffer::CONTINUATION_ID)
             {
                 ++buffer.badRecords;
                 ++slot;

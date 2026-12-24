@@ -34,13 +34,13 @@ struct FiberRecord
 {
     uint64_t cycles = 0;
     uint16_t eventId = 0;
-    uint64_t lanes[TRACE_LANE_COUNT] = {};
+    uint64_t lanes[detail::TRACE_LANE_COUNT] = {};
 };
 
 template <typename Event>
 static uint64_t decodeArg(const uint64_t * lanes, uint32_t index)
 {
-    TracePlacement placement = Event::LAYOUT.placements[index];
+    detail::TracePlacement placement = Event::LAYOUT.placements[index];
     uint64_t value = lanes[placement.lane] >> placement.shift;
     return Event::BITS[index] == 64 ? value : value & ((uint64_t(1) << Event::BITS[index]) - 1);
 }
@@ -64,7 +64,7 @@ static std::vector<FiberRecord> collectFiberRecords(const TestDump & dump, Fiber
                 FiberRecord fiberRecord;
                 fiberRecord.cycles = record.cycles;
                 fiberRecord.eventId = record.eventId;
-                std::copy(record.lanes, record.lanes + TRACE_LANE_COUNT, fiberRecord.lanes);
+                std::copy(record.lanes, record.lanes + detail::TRACE_LANE_COUNT, fiberRecord.lanes);
                 records.push_back(fiberRecord);
             }
         }
@@ -105,10 +105,10 @@ TEST(FiberTrace, RecordsTheLifetimeOfAFiber)
             FiberScheduler::sleep(1'000'000);
 
             char byte = 'x';
-            uint64_t bytesWritten = 0;
+            uint64_t bytesWritten;
             int r = FiberScheduler::write(params->writeFd, &byte, 1, 0, &bytesWritten);
             SILK_ASSERT(!r);
-            uint64_t bytesRead = 0;
+            uint64_t bytesRead;
             r = FiberScheduler::read(params->readFd, &byte, 1, 0, &bytesRead);
             SILK_ASSERT(!r);
             return 7;
@@ -128,7 +128,7 @@ TEST(FiberTrace, RecordsTheLifetimeOfAFiber)
     std::string sequence = "missing=" + std::to_string(Tracer::getMissingBufferCount()) + " ";
     for (const TestBuffer & buffer : dump.buffers)
     {
-        if (buffer.kind == TraceThreadKind::EXTERNAL || !buffer.records.empty())
+        if (buffer.kind == detail::TraceThreadKind::EXTERNAL || !buffer.records.empty())
         {
             sequence += "[k" + std::to_string(int(buffer.kind)) + " t" + std::to_string(buffer.threadId) + " n"
                 + std::to_string(buffer.records.size()) + "] ";
@@ -214,7 +214,7 @@ TEST(FiberTrace, IoCompletionNamesItsSubmission)
         static int fiberMain(Params * params) noexcept
         {
             char byte = 'y';
-            uint64_t bytesWritten = 0;
+            uint64_t bytesWritten;
             int r = FiberScheduler::write(params->writeFd, &byte, 1, 0, &bytesWritten);
             SILK_ASSERT(!r);
             return 0;
@@ -269,7 +269,7 @@ TEST(FiberTrace, ApplicationEventsRecordInsideTheRunOfTheirFiber)
     int r = Tracer::registerProvider(&::App::provider, &error);
     ASSERT_EQ(r, 0);
 
-    uint64_t mask = 0;
+    uint64_t mask;
     r = Tracer::parseGroups("request,fiber", &mask, &error);
     ASSERT_EQ(r, 0);
     uint64_t savedGroups = Tracer::getGroups();

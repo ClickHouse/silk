@@ -753,7 +753,13 @@ static int runServer(int argc, char ** argv)
     silk::FiberScheduler::initialize(&options);
     if (!traceGroups.empty())
     {
-        enableTraceGroups(traceGroups.c_str());
+        int r = enableTraceGroups(traceGroups.c_str());
+        if (r)
+        {
+            silk::FiberScheduler::destroy();
+            silk::destroy();
+            return 1;
+        }
     }
 
     SILK_INFO("starting server on %s:%u", cfg.host.c_str(), cfg.port);

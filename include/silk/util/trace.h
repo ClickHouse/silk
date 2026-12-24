@@ -7,6 +7,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
 #include <string_view>
 #include <type_traits>
 #include <utility>
@@ -16,6 +17,9 @@ namespace silk
 
 class Error;
 class FiberScheduler;
+
+namespace detail
+{
 
 /** Decoding of one trace event argument, as the readout tools print it. */
 enum class TraceArgType : uint8_t
@@ -75,6 +79,8 @@ struct TraceGroupInfo
     uint8_t bit = 0;
 };
 
+} // namespace detail
+
 /**
  * Schema of a set of trace events declared together by SILK_TRACE_DECLARE_PROVIDER. A provider owns one page of
  * event ids and a set of group bits; the readout learns every registered provider from the dump. A registered
@@ -85,9 +91,9 @@ struct TraceProvider
     /** Provider name. */
     const char * name = nullptr;
     /** Events of the provider, eventCount entries. */
-    const TraceEventInfo * events = nullptr;
+    const detail::TraceEventInfo * events = nullptr;
     /** Groups of the provider, groupCount entries. */
-    const TraceGroupInfo * groups = nullptr;
+    const detail::TraceGroupInfo * groups = nullptr;
     /** One bit per event, set while Tracer::setEvents keeps the event off; eventCount / 64 + 1 words. */
     std::atomic<uint64_t> * disabledEvents = nullptr;
     /** First event id of the provider page. */
@@ -99,6 +105,9 @@ struct TraceProvider
     /** Next registered provider; set before the provider is published. */
     TraceProvider * next = nullptr;
 };
+
+namespace detail
+{
 
 /** Kind of the thread that owns a trace buffer. */
 enum class TraceThreadKind : uint8_t
@@ -141,14 +150,16 @@ struct TraceBuffer
         uint64_t * words = nullptr;
         /** Slot count minus one; the slot count is a power of two. */
         uint64_t slotMask = 0;
-        /** writeIndex when the current owner attached; older records belong to a previous owner. */
+        /** writeIndex when the last owner attached; older records belong to a previous owner. */
         uint64_t ownerStartIndex = 0;
-        /** Kernel thread id of the current owner; zero while free. */
+        /** Kernel thread id of the last owner, kept after it detaches so its records keep their owner. */
         int32_t threadId = 0;
         /** Processor number of a scheduler thread; kInvalidProcessorNumber otherwise. */
         uint16_t processorNumber = kInvalidProcessorNumber;
-        /** Kind of the current owner. */
+        /** Kind of the last owner. */
         TraceThreadKind threadKind = TraceThreadKind::NONE;
+        /** True while a thread owns the buffer. */
+        bool bound = false;
         /** Next free external buffer. */
         TraceBuffer * nextFree = nullptr;
     };
@@ -186,14 +197,19 @@ struct TraceMaskChange
     TraceChangeKind kind = TraceChangeKind::GROUPS;
 };
 
+} // namespace detail
+
 /** Called with the address and size of a ring mapping after it is mapped and before it is unmapped. */
 using TraceMemoryCallback = void(void * address, size_t size) noexcept;
+
+namespace detail
+{
 
 /** Global tracer state. */
 struct TraceState
 {
     /** Group mask changes and event switches kept for the dump; older changes are dropped. */
-    static constexpr uint32_t MASK_HISTORY_SIZE = 64;
+    static constexpr uint32_t MASK_HISTORY_SIZE = 256;
 
     /** Read-mostly line polled by every probe. */
     struct alignas(kCacheLineSize)
@@ -251,6 +267,11 @@ struct TraceState
  * Requires silk::initialize (the TSC frequency). Lifecycle: initialize once, destroy after the last probe and the
  * last dump have finished.
  */
+template <uint16_t Id, uint8_t Group, typename Signature>
+struct TraceEvent;
+
+} // namespace detail
+
 class Tracer
 {
 public:
@@ -325,8 +346,8 @@ public:
 
     /**
      * Turn events on or off inside their enabled groups: a comma-separated list of event names, each "Event" or
-     * "Provider.Event", or "all". Every event starts on; the switches are process-wide and outlive destroy. The
-     * tracer's own ThreadAttach is always recorded. EINVAL names an unknown event, and then nothing changes.
+     * "Provider.Event", or "all" (case-insensitive). Every event starts on at initialize. The tracer's own
+     * ThreadAttach is always recorded. EINVAL names an unknown event, and then nothing changes.
      */
     static int setEvents(std::string_view names, bool enabled, Error * error) noexcept;
 
@@ -350,7 +371,7 @@ public:
 
 private:
     template <uint16_t Id, uint8_t Group, typename Signature>
-    friend struct TraceEvent;
+    friend struct detail::TraceEvent;
     friend class FiberScheduler;
     friend struct TraceThreadSlot;
 
@@ -358,24 +379,27 @@ private:
     // Thread binding (the scheduler and the event writers).
     //
 
-    /** Bind the reserved buffer of a scheduler (index = processor) or worker (index = worker number) thread. */
-    static void attachThread(TraceThreadKind kind, uint16_t index) noexcept;
+    /**
+     * Bind the reserved buffer of a scheduler (index = processor) or worker (index = worker number) thread; without
+     * one, the thread takes an external buffer at its first event.
+     */
+    static void attachThread(detail::TraceThreadKind kind, uint16_t index) noexcept;
 
     /** Unbind the calling thread's buffer; an external buffer returns to the pool. */
     static void detachThread() noexcept;
 
     /** Return the calling thread's buffer, binding an external one on first use; null when none is free. */
-    static TraceBuffer * getThreadBuffer() noexcept;
+    static detail::TraceBuffer * getThreadBuffer() noexcept;
 
     //
     // Helpers.
     //
 
     /** Bind a free external buffer to the calling thread. */
-    static TraceBuffer * attachExternalThread() noexcept;
+    static detail::TraceBuffer * attachExternalThread() noexcept;
 
     /** Make the calling thread, threadId, the owner of buffer; poolLock is held. */
-    static void bindBuffer(TraceBuffer * buffer, TraceThreadKind kind, uint16_t processorNumber, int32_t threadId) noexcept;
+    static void bindBuffer(detail::TraceBuffer * buffer, detail::TraceThreadKind kind, uint16_t processorNumber, int32_t threadId) noexcept;
 
     /** Register one of silk's own providers, which may use silk's pages and group bits. */
     static int registerSilkProvider(TraceProvider * provider, Error * error) noexcept;
@@ -387,7 +411,7 @@ private:
     static void changeGroups(uint64_t setMask, uint64_t clearMask, bool startsCapture) noexcept;
 
     /** Add an entry to the history; providerLock is held. */
-    static void recordChange(uint64_t cycles, uint64_t groupMask, TraceChangeKind kind, uint16_t eventId) noexcept;
+    static void recordChange(uint64_t cycles, uint64_t groupMask, detail::TraceChangeKind kind, uint16_t eventId) noexcept;
 
     /**
      * Find the events of one name of a setEvents list, and with apply switch them and record each switch that
@@ -396,21 +420,91 @@ private:
     static bool switchEvents(std::string_view name, bool enabled, bool apply, uint64_t cycles) noexcept;
 
     /** Sample the TSC and the two clocks. */
-    static void sampleClockAnchor(TraceClockAnchor * anchor) noexcept;
+    static void sampleClockAnchor(detail::TraceClockAnchor * anchor) noexcept;
 
     //
     // State.
     //
 
     /** The process-wide state. */
-    inline static TraceState state;
+    inline static detail::TraceState state;
 };
 
 //
 // Argument encoding.
 //
 
-/** Encodes a trace argument of type T into at most 64 bits. Specialize for new argument types. */
+/**
+ * Enumerator names of enum T in the dump, indexed by value from zero. For an enum declared elsewhere, specialize it in
+ * namespace silk with a static constexpr NAMES array (or a std::span over an existing table):
+ *
+ *   template <>
+ *   struct silk::TraceEnum<app::LockMode>
+ *   {
+ *       static constexpr const char * NAMES[] = {"Shared", "Exclusive"};
+ *   };
+ *
+ * SILK_TRACE_ENUM declares a new enum and provides its names. The names must live as long as the process.
+ */
+template <typename T>
+struct TraceEnum
+{
+    /** The names SILK_TRACE_ENUM declared for T. */
+    static constexpr const auto & NAMES = silkTraceEnumNames(T{});
+};
+
+/**
+ * Eight characters of text as one trace argument. An event carries a longer text as several TraceText arguments
+ * named base0, base1, ...; the readout joins them into one string named base.
+ */
+struct TraceText
+{
+    /** The characters, the first one in the low byte; unused bytes are zero. */
+    uint64_t chars = 0;
+};
+
+/** Return part (0, 1, ...) of text as eight characters for a TraceText argument. */
+inline TraceText makeTraceText(std::string_view text, uint32_t part) noexcept
+{
+    TraceText result;
+    for (uint32_t i = 0; i < 8 && part * 8 + i < text.size(); ++i)
+    {
+        result.chars |= uint64_t(uint8_t(text[part * 8 + i])) << (8 * i);
+    }
+    return result;
+}
+
+/** A processor number as a trace argument; the readout prints kInvalidProcessorNumber as none. */
+struct TraceProcessor
+{
+    /** Wrap a processor number; implicit, so probes pass a uint16_t. */
+    constexpr TraceProcessor(uint16_t number) noexcept;
+
+    /** The processor number. */
+    uint16_t number = kInvalidProcessorNumber;
+};
+
+namespace detail
+{
+
+/** True when no name has an explicit value ("A = 1"), which SILK_TRACE_ENUM cannot index. */
+template <size_t N>
+constexpr bool areTraceEnumNamesPlain(const char * const (&names)[N]) noexcept
+{
+    for (const char * name : names)
+    {
+        for (const char * c = name; *c; ++c)
+        {
+            if (*c == '=')
+            {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+/** Encodes a trace argument of type T into at most 64 bits; the set of argument types is closed. */
 template <typename T, typename Enable = void>
 struct TraceArg;
 
@@ -448,18 +542,21 @@ struct TraceArg<bool>
     static uint64_t encode(bool value) noexcept;
 };
 
-/** Enums declared with SILK_TRACE_ENUM. */
+/** Enums with names from TraceEnum. */
 template <typename T>
 struct TraceArg<T, std::enable_if_t<std::is_enum_v<T>>>
 {
+    static_assert(
+        std::size(TraceEnum<T>::NAMES) > 0 && std::size(TraceEnum<T>::NAMES) <= 255, "a trace enum has 1 to 255 enumerator names");
+
     /** Bits the value takes in the record. */
     static constexpr uint8_t BITS = sizeof(T) * 8;
     /** How the readout decodes the value. */
     static constexpr TraceArgType TYPE = TraceArgType::ENUM;
     /** Enumerator names, indexed by value. */
-    static constexpr const char * const * ENUM_NAMES = getTraceEnumNames(T{});
+    static constexpr const char * const * ENUM_NAMES = std::data(TraceEnum<T>::NAMES);
     /** Number of ENUM_NAMES. */
-    static constexpr uint8_t ENUM_COUNT = getTraceEnumCount(T{});
+    static constexpr uint8_t ENUM_COUNT = std::size(TraceEnum<T>::NAMES);
 
     /** Return the underlying value. */
     static uint64_t encode(T value) noexcept;
@@ -482,27 +579,6 @@ struct TraceArg<T *>
     static uint64_t encode(T * value) noexcept;
 };
 
-/**
- * Eight characters of text as one trace argument. An event carries a longer text as several TraceText arguments
- * named base0, base1, ...; the readout joins them into one string named base.
- */
-struct TraceText
-{
-    /** The characters, the first one in the low byte; unused bytes are zero. */
-    uint64_t chars = 0;
-};
-
-/** Return part (0, 1, ...) of text as eight characters for a TraceText argument. */
-inline TraceText makeTraceText(std::string_view text, uint32_t part) noexcept
-{
-    TraceText result;
-    for (uint32_t i = 0; i < 8 && part * 8 + i < text.size(); ++i)
-    {
-        result.chars |= uint64_t(uint8_t(text[part * 8 + i])) << (8 * i);
-    }
-    return result;
-}
-
 /** Short text. */
 template <>
 struct TraceArg<TraceText>
@@ -518,16 +594,6 @@ struct TraceArg<TraceText>
 
     /** Return the characters. */
     static uint64_t encode(TraceText text) noexcept;
-};
-
-/** A processor number as a trace argument; the readout prints kInvalidProcessorNumber as none. */
-struct TraceProcessor
-{
-    /** Wrap a processor number; implicit, so probes pass a uint16_t. */
-    constexpr TraceProcessor(uint16_t number) noexcept;
-
-    /** The processor number. */
-    uint16_t number = kInvalidProcessorNumber;
 };
 
 /** Processor numbers. */
@@ -626,9 +692,39 @@ struct TraceArgTable
     TraceArgInfo args[ArgCount ? ArgCount : 1] = {};
 };
 
+} // namespace detail
+
+
 //
 // Inline definitions.
 //
+
+inline bool Tracer::isEnabled(uint64_t groupMask) noexcept
+{
+    if constexpr (!COMPILED)
+    {
+        return false;
+    }
+    return state.groupMask.load(std::memory_order_relaxed) & groupMask;
+}
+
+inline uint64_t Tracer::getGroups() noexcept
+{
+    return state.groupMask.load(std::memory_order_relaxed);
+}
+
+inline uint64_t Tracer::getMissingBufferCount() noexcept
+{
+    return state.missingBufferCount.load(std::memory_order_relaxed);
+}
+
+constexpr TraceProcessor::TraceProcessor(uint16_t number) noexcept
+    : number(number)
+{
+}
+
+namespace detail
+{
 
 inline void TraceBuffer::write(uint64_t cycles, uint16_t eventId, const uint64_t * lanes, uint32_t slotCount) noexcept
 {
@@ -660,25 +756,6 @@ inline void TraceBuffer::write(uint64_t cycles, uint16_t eventId, const uint64_t
     writeIndex.store(endIndex, std::memory_order_release);
 }
 
-inline bool Tracer::isEnabled(uint64_t groupMask) noexcept
-{
-    if constexpr (!COMPILED)
-    {
-        return false;
-    }
-    return state.groupMask.load(std::memory_order_relaxed) & groupMask;
-}
-
-inline uint64_t Tracer::getGroups() noexcept
-{
-    return state.groupMask.load(std::memory_order_relaxed);
-}
-
-inline uint64_t Tracer::getMissingBufferCount() noexcept
-{
-    return state.missingBufferCount.load(std::memory_order_relaxed);
-}
-
 template <typename T>
 uint64_t TraceArg<T, std::enable_if_t<std::is_integral_v<T> && !std::is_same_v<T, bool>>>::encode(T value) noexcept
 {
@@ -705,11 +782,6 @@ uint64_t TraceArg<T *>::encode(T * value) noexcept
 inline uint64_t TraceArg<TraceText>::encode(TraceText text) noexcept
 {
     return text.chars;
-}
-
-constexpr TraceProcessor::TraceProcessor(uint16_t number) noexcept
-    : number(number)
-{
 }
 
 inline uint64_t TraceArg<TraceProcessor>::encode(TraceProcessor processor) noexcept
@@ -795,13 +867,13 @@ constexpr TraceArgTable<Event, ArgCount>::TraceArgTable(const char * const * nam
     Event::describe(names, args);
 }
 
+} // namespace detail
+
 } // namespace silk
 
-/** Strip one pair of parentheses. */
-#define SILK_TRACE_UNPAREN(...) __VA_ARGS__
-
 /**
- * Declare an enum usable as a trace argument; the readout prints its enumerator names.
+ * Declare an enum usable as a trace argument; the readout prints its enumerator names. The enumerators take no
+ * explicit values. For an enum declared elsewhere, specialize silk::TraceEnum instead.
  *
  *   SILK_TRACE_ENUM(EnqueueKind, LOCAL, MIGRATE)
  */
@@ -811,13 +883,10 @@ constexpr TraceArgTable<Event, ArgCount>::TraceArgTable(const char * const * nam
         __VA_ARGS__ \
     }; \
     inline constexpr const char * name##TraceNames[] = {SILK_TRACE_ENUM_NAMES(__VA_ARGS__)}; \
-    constexpr const char * const * getTraceEnumNames(name) noexcept \
+    static_assert(silk::detail::areTraceEnumNamesPlain(name##TraceNames), "SILK_TRACE_ENUM takes enumerators without values"); \
+    constexpr const auto & silkTraceEnumNames(name) noexcept \
     { \
         return name##TraceNames; \
-    } \
-    constexpr uint8_t getTraceEnumCount(name) noexcept \
-    { \
-        return sizeof(name##TraceNames) / sizeof(name##TraceNames[0]); \
     }
 
 #define SILK_TRACE_STRINGIFY_ONE(x) #x,
@@ -835,24 +904,24 @@ constexpr TraceArgTable<Event, ArgCount>::TraceArgTable(const char * const * nam
 #define SILK_TRACE_EXPAND1(...) __VA_ARGS__
 
 #define SILK_TRACE_DECLARE_GROUP(name, bit) static constexpr uint8_t name = bit;
-#define SILK_TRACE_DESCRIBE_GROUP(name, bit) silk::TraceGroupInfo{#name, bit},
+#define SILK_TRACE_DESCRIBE_GROUP(name, bit) silk::detail::TraceGroupInfo{#name, bit},
 #define SILK_TRACE_EVENT_INDEX(name, group, types, names) name##Index,
 #define SILK_TRACE_SIGNATURE(...) void(__VA_ARGS__)
 #define SILK_TRACE_NAME_ARRAY(...) {__VA_ARGS__ __VA_OPT__(, ) nullptr}
 #define SILK_TRACE_DECLARE_EVENT(name, group, types, names) \
-    using name##Event = silk::TraceEvent<ID_BASE + name##Index, group, SILK_TRACE_SIGNATURE types>; \
+    using name##Event = silk::detail::TraceEvent<ID_BASE + name##Index, group, SILK_TRACE_SIGNATURE types>; \
     struct name : name##Event \
     { \
         static constexpr const char * NAMES[] = SILK_TRACE_NAME_ARRAY names; \
         static_assert(sizeof(NAMES) / sizeof(NAMES[0]) == ARG_COUNT + 1, "trace event names and types differ in count"); \
-        static constexpr silk::TraceArgTable<name##Event, ARG_COUNT> ARGS{NAMES}; \
+        static constexpr silk::detail::TraceArgTable<name##Event, ARG_COUNT> ARGS{NAMES}; \
         static bool isEventEnabled() noexcept \
         { \
             return !((disabledEvents[name##Index / 64].load(std::memory_order_relaxed) >> (name##Index % 64)) & 1); \
         } \
     };
 #define SILK_TRACE_DESCRIBE_EVENT(name, group, types, names) \
-    silk::TraceEventInfo{#name, name::ARGS.args, name::ID, name::GROUP, name::ARG_COUNT, name::LAYOUT.slotCount},
+    silk::detail::TraceEventInfo{#name, name::ARGS.args, name::ID, name::GROUP, name::ARG_COUNT, name::LAYOUT.slotCount},
 
 /**
  * Declare a trace provider in a namespace of its own: an event-id page, groups and events. Each event line is
@@ -874,8 +943,8 @@ constexpr TraceArgTable<Event, ArgCount>::TraceArgTable(const char * const * nam
     static constexpr uint16_t ID_BASE = idBase; \
     groupList(SILK_TRACE_DECLARE_GROUP) enum : uint16_t { eventList(SILK_TRACE_EVENT_INDEX) EVENT_COUNT }; \
     inline std::atomic<uint64_t> disabledEvents[EVENT_COUNT / 64 + 1]{}; \
-    eventList(SILK_TRACE_DECLARE_EVENT) inline constexpr silk::TraceEventInfo events[] = {eventList(SILK_TRACE_DESCRIBE_EVENT)}; \
-    inline constexpr silk::TraceGroupInfo groups[] = {groupList(SILK_TRACE_DESCRIBE_GROUP)}; \
+    eventList(SILK_TRACE_DECLARE_EVENT) inline constexpr silk::detail::TraceEventInfo events[] = {eventList(SILK_TRACE_DESCRIBE_EVENT)}; \
+    inline constexpr silk::detail::TraceGroupInfo groups[] = {groupList(SILK_TRACE_DESCRIBE_GROUP)}; \
     inline silk::TraceProvider provider{ \
         #name, events, groups, disabledEvents, ID_BASE, EVENT_COUNT, static_cast<uint8_t>(sizeof(groups) / sizeof(groups[0])), nullptr}; \
     }

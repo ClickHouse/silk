@@ -10,12 +10,34 @@
 #include <cstring>
 #include <map>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
+#include <fcntl.h>
 #include <unistd.h>
 
 #include <sys/mman.h>
+
+namespace traceapp
+{
+
+/** An enum declared without SILK_TRACE_ENUM, as an application's own type. */
+enum class Shape : uint8_t
+{
+    ROUND,
+    SQUARE,
+};
+
+} // namespace traceapp
+
+/** The names of the application's enum in the dump. */
+template <>
+struct silk::TraceEnum<traceapp::Shape>
+{
+    /** Enumerator names, indexed by value. */
+    static constexpr const char * NAMES[] = {"ROUND", "SQUARE"};
+};
 
 namespace silk
 {
@@ -37,6 +59,11 @@ SILK_TRACE_ENUM(TraceTestColor, RED, GREEN, BLUE)
 
 SILK_TRACE_DECLARE_PROVIDER(TraceTest, 0x1000, TRACE_TEST_GROUPS, TRACE_TEST_EVENTS)
 
+// An event whose argument is an enum named through TraceEnum.
+#define TRACE_SHAPE_GROUPS(GROUP) GROUP(SHAPE, 46)
+#define TRACE_SHAPE_EVENTS(EVENT) EVENT(Shaped, SHAPE, (traceapp::Shape), ("shape"))
+SILK_TRACE_DECLARE_PROVIDER(TraceShape, 0x7000, TRACE_SHAPE_GROUPS, TRACE_SHAPE_EVENTS)
+
 // Providers that clash with TraceTest: the same id page, a page that does not start on a page boundary, and a
 // group name that differs only in case.
 #define TRACE_CLASH_GROUPS(GROUP) GROUP(GAMMA, 42)
@@ -53,6 +80,24 @@ SILK_TRACE_DECLARE_PROVIDER(TraceTwice, 0x6000, TRACE_TWICE_GROUPS, TRACE_TWICE_
 #define TRACE_NAME_CLASH_GROUPS(GROUP) GROUP(alpha, 43)
 #define TRACE_NAME_CLASH_EVENTS(EVENT) EVENT(NameClash, alpha, (), ())
 SILK_TRACE_DECLARE_PROVIDER(TraceNameClash, 0x4000, TRACE_NAME_CLASH_GROUPS, TRACE_NAME_CLASH_EVENTS)
+// Providers with names the dump schema cannot carry, an event on a group the provider does not declare, a group
+// named all, and a second provider named TraceTest.
+#define TRACE_BAD_ARG_GROUPS(GROUP) GROUP(BADARG, 47)
+#define TRACE_BAD_ARG_EVENTS(EVENT) EVENT(BadArg, BADARG, (uint32_t), ("request id"))
+SILK_TRACE_DECLARE_PROVIDER(TraceBadArg, 0x8000, TRACE_BAD_ARG_GROUPS, TRACE_BAD_ARG_EVENTS)
+#define TRACE_STRAY_GROUPS(GROUP) GROUP(STRAY, 48)
+#define TRACE_STRAY_EVENTS(EVENT) EVENT(Declared, STRAY, (), ()) EVENT(Stray, 49, (), ())
+SILK_TRACE_DECLARE_PROVIDER(TraceStray, 0x9000, TRACE_STRAY_GROUPS, TRACE_STRAY_EVENTS)
+#define TRACE_ALL_GROUPS(GROUP) GROUP(all, 50)
+#define TRACE_ALL_EVENTS(EVENT) EVENT(Everything, all, (), ())
+SILK_TRACE_DECLARE_PROVIDER(TraceAllGroup, 0xA000, TRACE_ALL_GROUPS, TRACE_ALL_EVENTS)
+namespace other
+{
+#define TRACE_SAME_NAME_GROUPS(GROUP) GROUP(SAMENAME, 51)
+#define TRACE_SAME_NAME_EVENTS(EVENT) EVENT(SameName, SAMENAME, (), ())
+SILK_TRACE_DECLARE_PROVIDER(TraceTest, 0xB000, TRACE_SAME_NAME_GROUPS, TRACE_SAME_NAME_EVENTS)
+} // namespace other
+
 // Application providers on silk's pages: refused whatever their name.
 #define TRACE_SILK_PAGE_GROUPS(GROUP) GROUP(SILKPAGE, 44)
 #define TRACE_SILK_PAGE_EVENTS(EVENT) EVENT(SilkPage, SILKPAGE, (), ())
@@ -131,9 +176,9 @@ TEST(TraceLayout, PacksTextEightCharactersPerPart)
 
 TEST(TraceLayout, DescribesArguments)
 {
-    const TraceArgInfo & color = TraceTest::Wide::ARGS.args[7];
+    const detail::TraceArgInfo & color = TraceTest::Wide::ARGS.args[7];
     ASSERT_STREQ(color.name, "color");
-    ASSERT_EQ(color.type, TraceArgType::ENUM);
+    ASSERT_EQ(color.type, detail::TraceArgType::ENUM);
     ASSERT_EQ(color.enumCount, 3);
     ASSERT_STREQ(color.enumNames[2], "BLUE");
     ASSERT_EQ(TraceTest::Wide::ID, 0x1003);
@@ -158,7 +203,7 @@ TEST_F(TraceTestFixture, RecordsEnabledGroupsOnly)
     TestDump result = dump();
     const TestBuffer * buffer = findThreadBuffer(result, getThreadId());
     ASSERT_TRUE(buffer);
-    ASSERT_EQ(buffer->kind, TraceThreadKind::EXTERNAL);
+    ASSERT_EQ(buffer->kind, detail::TraceThreadKind::EXTERNAL);
 
     // ThreadAttach, Small, Empty, Sequence(2).
     ASSERT_EQ(buffer->records.size(), 4u);
@@ -170,6 +215,28 @@ TEST_F(TraceTestFixture, RecordsEnabledGroupsOnly)
     ASSERT_EQ(buffer->records[3].lanes[1], 2u);
     ASSERT_LE(buffer->records[1].cycles, buffer->records[3].cycles);
     ASSERT_NE(result.schema.find("arg color 3 5 0 8 RED,GREEN,BLUE"), std::string::npos);
+}
+
+TEST_F(TraceTestFixture, NamesAnExistingEnum)
+{
+#if defined(SILK_TRACE_DISABLED)
+    GTEST_SKIP() << "trace probes are compiled out";
+#endif
+
+    start(16, 1, TraceShape::Shaped::GROUP_MASK);
+    Error error;
+    int r = Tracer::registerProvider(&TraceShape::provider, &error);
+    ASSERT_EQ(r, 0);
+
+    SILK_TRACE(TraceShape, Shaped, traceapp::Shape::SQUARE);
+
+    TestDump result = dump();
+    const TestBuffer * buffer = findThreadBuffer(result, getThreadId());
+    ASSERT_TRUE(buffer);
+    ASSERT_EQ(buffer->records.size(), 2u);
+    ASSERT_EQ(buffer->records[1].eventId, TraceShape::Shaped::ID);
+    ASSERT_EQ(buffer->records[1].lanes[0], 1u);
+    ASSERT_NE(result.schema.find("arg shape 3 0 0 8 ROUND,SQUARE"), std::string::npos);
 }
 
 TEST_F(TraceTestFixture, WrapKeepsTheNewestRecords)
@@ -242,7 +309,7 @@ TEST_F(TraceTestFixture, ExitedThreadReturnsItsBuffer)
     TestDump result = dump();
     ASSERT_EQ(result.buffers.size(), 1u);
     const TestBuffer & buffer = result.buffers[0];
-    ASSERT_EQ(buffer.kind, TraceThreadKind::EXTERNAL);
+    ASSERT_EQ(buffer.kind, detail::TraceThreadKind::EXTERNAL);
     ASSERT_EQ(buffer.threadId, getThreadId());
     ASSERT_EQ(buffer.records.size(), 6u);
     int32_t owners[] = {firstThreadId, secondThreadId, getThreadId()};
@@ -252,6 +319,34 @@ TEST_F(TraceTestFixture, ExitedThreadReturnsItsBuffer)
         ASSERT_EQ(int32_t(buffer.records[2 * i].lanes[0] & 0xFFFFFFFF), owners[i]);
         ASSERT_EQ(buffer.records[2 * i + 1].lanes[1], i + 1);
     }
+}
+
+TEST_F(TraceTestFixture, ExitedThreadStaysTheOwnerOfItsBuffer)
+{
+#if defined(SILK_TRACE_DISABLED)
+    GTEST_SKIP() << "trace probes are compiled out";
+#endif
+
+    start(16, 1, ALL_TEST_GROUPS);
+
+    // The thread wraps its ring, so its ThreadAttach is gone, and exits before the dump.
+    int32_t writerThreadId = 0;
+    std::thread writer(
+        [&]
+        {
+            writerThreadId = getThreadId();
+            for (uint64_t sequence = 0; sequence < 64; ++sequence)
+            {
+                SILK_TRACE(TraceTest, Sequence, sequence);
+            }
+        });
+    writer.join();
+
+    TestDump result = dump();
+    ASSERT_EQ(result.buffers.size(), 1u);
+    ASSERT_EQ(result.buffers[0].threadId, writerThreadId);
+    ASSERT_EQ(result.buffers[0].kind, detail::TraceThreadKind::EXTERNAL);
+    ASSERT_EQ(result.buffers[0].records.size(), 16u);
 }
 
 TEST_F(TraceTestFixture, SnapshotWhileWriting)
@@ -387,6 +482,19 @@ TEST_F(TraceTestFixture, RegisterProviderRejectsATakenPage)
     r = Tracer::registerProvider(&TraceTracerPage::provider, &tracerPageError);
     ASSERT_EQ(r, EINVAL);
 
+    Error badArgError;
+    r = Tracer::registerProvider(&TraceBadArg::provider, &badArgError);
+    ASSERT_EQ(r, EINVAL);
+    Error strayError;
+    r = Tracer::registerProvider(&TraceStray::provider, &strayError);
+    ASSERT_EQ(r, EINVAL);
+    Error allError;
+    r = Tracer::registerProvider(&TraceAllGroup::provider, &allError);
+    ASSERT_EQ(r, EINVAL);
+    Error sameNameError;
+    r = Tracer::registerProvider(&other::TraceTest::provider, &sameNameError);
+    ASSERT_EQ(r, EEXIST);
+
     // Registering the same provider again does nothing.
     r = Tracer::registerProvider(&TraceTest::provider, &error);
     ASSERT_EQ(r, 0);
@@ -413,7 +521,7 @@ TEST(TraceProvider, RegistersBeforeInitialize)
     r = Tracer::initialize(options, &error);
     ASSERT_EQ(r, 0);
 
-    uint64_t mask = 0;
+    uint64_t mask;
     r = Tracer::parseGroups("early", &mask, &error);
     ASSERT_EQ(r, 0);
     Tracer::setGroups(mask);
@@ -433,7 +541,7 @@ TEST_F(TraceTestFixture, ParsesGroupNames)
     start(16, 1, 0);
 
     Error error;
-    uint64_t mask = 0;
+    uint64_t mask;
     int r = Tracer::parseGroups("alpha,BETA", &mask, &error);
     ASSERT_EQ(r, 0);
     ASSERT_EQ(mask, TraceTest::Empty::GROUP_MASK | TraceTest::Sequence::GROUP_MASK);
@@ -442,13 +550,66 @@ TEST_F(TraceTestFixture, ParsesGroupNames)
     ASSERT_EQ(r, 0);
     ASSERT_EQ(mask, TraceTest::Empty::GROUP_MASK | 0x5);
 
-    r = Tracer::parseGroups("all", &mask, &error);
+    r = Tracer::parseGroups("ALL", &mask, &error);
     ASSERT_EQ(r, 0);
     ASSERT_EQ(mask, UINT64_MAX);
 
     Error unknownError;
     r = Tracer::parseGroups("alpha,nosuchgroup", &mask, &unknownError);
     ASSERT_EQ(r, EINVAL);
+
+    // A mask is digits: strtoull alone would take "-1" as all bits.
+    Error negativeError;
+    r = Tracer::parseGroups("-1", &mask, &negativeError);
+    ASSERT_EQ(r, EINVAL);
+    Error spaceError;
+    r = Tracer::parseGroups(" 5", &mask, &spaceError);
+    ASSERT_EQ(r, EINVAL);
+}
+
+TEST_F(TraceTestFixture, SwitchesEventsByProviderAndName)
+{
+    start(16, 1, 0);
+
+    Error error;
+    int r = Tracer::setEvents("ALL", false, &error);
+    ASSERT_EQ(r, 0);
+    ASSERT_FALSE(TraceTest::Small::isEventEnabled());
+    r = Tracer::setEvents("all", true, &error);
+    ASSERT_EQ(r, 0);
+    ASSERT_TRUE(TraceTest::Small::isEventEnabled());
+
+    // An empty provider or event name around the dot names nothing.
+    Error emptyProviderError;
+    r = Tracer::setEvents(".Small", false, &emptyProviderError);
+    ASSERT_EQ(r, EINVAL);
+    Error emptyEventError;
+    r = Tracer::setEvents("TraceTest.", false, &emptyEventError);
+    ASSERT_EQ(r, EINVAL);
+    ASSERT_TRUE(TraceTest::Small::isEventEnabled());
+}
+
+TEST(TraceDump, LeavesTheFileAloneWithoutATracer)
+{
+    char path[] = "/tmp/silk-trace-test-XXXXXX";
+    int fd = ::mkstemp(path);
+    ASSERT_GE(fd, 0);
+    ssize_t written = ::write(fd, "keep", 4);
+    ASSERT_EQ(written, 4);
+    ::close(fd);
+
+    Error error;
+    int r = Tracer::dump(path, &error);
+    ASSERT_EQ(r, EINVAL);
+
+    char contents[8] = {};
+    fd = ::open(path, O_RDONLY);
+    ASSERT_GE(fd, 0);
+    ssize_t bytesRead = ::read(fd, contents, sizeof(contents));
+    ::close(fd);
+    ::unlink(path);
+    ASSERT_EQ(bytesRead, 4);
+    ASSERT_EQ(std::string_view(contents, 4), "keep");
 }
 
 TEST_F(TraceTestFixture, EnablesAndDisablesGroups)
@@ -642,13 +803,53 @@ TEST_F(TraceTestFixture, DumpsTheMaskHistoryAndTheCapture)
     ASSERT_EQ(captureCycles, maskCycles[2]);
 }
 
+TEST_F(TraceTestFixture, StartsEveryEventOnAtInitialize)
+{
+    start(16, 1, 0);
+    Error error;
+    int r = Tracer::setEvents("Small", false, &error);
+    ASSERT_EQ(r, 0);
+    ASSERT_FALSE(TraceTest::Small::isEventEnabled());
+
+    Tracer::destroy();
+    start(16, 1, 0);
+    ASSERT_TRUE(TraceTest::Small::isEventEnabled());
+}
+
+TEST_F(TraceTestFixture, DumpsTheLostHistoryAndTheMissingBuffers)
+{
+#if defined(SILK_TRACE_DISABLED)
+    GTEST_SKIP() << "trace probes are compiled out";
+#endif
+
+    start(16, 1, ALL_TEST_GROUPS);
+
+    // This thread takes the only external buffer, so the next thread finds none.
+    SILK_TRACE(TraceTest, Empty);
+    std::thread other([] { SILK_TRACE(TraceTest, Empty); });
+    other.join();
+
+    Error error;
+    for (uint32_t i = 0; i <= detail::TraceState::MASK_HISTORY_SIZE; ++i)
+    {
+        int r = Tracer::setEvents("Small", i % 2 == 1, &error);
+        ASSERT_EQ(r, 0);
+    }
+
+    TestDump result = dump();
+    int r = Tracer::setEvents("all", true, &error);
+    ASSERT_EQ(r, 0);
+    ASSERT_NE(result.schema.find("\nhistory-truncated\n"), std::string::npos);
+    ASSERT_NE(result.schema.find("\nmissing-buffers 1\n"), std::string::npos);
+}
+
 TEST_F(TraceTestFixture, KeepsTheGroupMaskOfATruncatedHistory)
 {
     start(64, 1, TraceTest::Small::GROUP_MASK);
 
     // More switches than the history keeps: the dump starts the retained history with the group mask then.
     Error error;
-    for (uint32_t i = 0; i < TraceState::MASK_HISTORY_SIZE; ++i)
+    for (uint32_t i = 0; i < detail::TraceState::MASK_HISTORY_SIZE; ++i)
     {
         int r = Tracer::setEvents("Small", i % 2 == 1, &error);
         ASSERT_EQ(r, 0);

@@ -19,9 +19,9 @@ void printPmc(const Pmc::Counts & counts, uint64_t windowIos) noexcept;
 
 /**
  * Enable the named trace groups (Tracer::parseGroups syntax) after FiberScheduler::initialize registered the
- * scheduler's groups. Asserts on an unknown name.
+ * scheduler's groups. Logs and returns EINVAL for an unknown name or when the probes are compiled out.
  */
-void enableTraceGroups(const char * names) noexcept;
+int enableTraceGroups(const char * names) noexcept;
 
 /**
  * Write the tracer's rings to path; logs and returns the errno on failure.

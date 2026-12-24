@@ -196,7 +196,8 @@ public:
         cpu_set_t cpuMask = defaultCpuMask();
 
         // Event tracer ring of each scheduler thread, in 32-byte slots (rounded up to a power of
-        // two). Zero leaves the tracer uninitialized: no rings, nothing recorded.
+        // two). Zero leaves the tracer to the application: nothing is recorded unless it calls
+        // Tracer::initialize itself, and the scheduler threads then use its reserved buffers.
         uint32_t traceSchedulerSlots = 32 * 1024;
 
         // Event tracer ring of each thread worker, in slots.
