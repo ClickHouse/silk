@@ -173,6 +173,21 @@ class Coverage:
             ).items()
         }
         self.ring_off = _get_ring_off(dump, requirement_keys)
+        # Per relationship, where any ring that writes its records may have dropped one.
+        self.any_off: dict[str, tuple[list[int], list[int]]] = {}
+        if self.ring_off:
+            self.any_off = {
+                "wait": _get_any_ring_off(
+                    dump,
+                    self.ring_off,
+                    {"FiberEnqueue": "enqueue", "FiberRun": "dequeue"},
+                ),
+                "io": _get_any_ring_off(
+                    dump,
+                    self.ring_off,
+                    {"IoEnqueue": "io_enqueue", "IoComplete": "io_complete"},
+                ),
+            }
         self.has_gaps = bool(self.ring_off) or any(
             starts for starts, _ in self.off.values()
         )
@@ -196,6 +211,16 @@ class Coverage:
             for leg in legs
             if leg in self.ring_off
         )
+
+    def has_any_ring_gap(self, relationship: str, begin: int, end: int) -> bool:
+        """True when a ring that writes the records of relationship (wait or io) may have dropped one
+        between begin and end, in either order."""
+        intervals = self.any_off.get(relationship)
+        if intervals is None:
+            return False
+        if begin > end:
+            begin, end = end, begin
+        return _overlaps(intervals, begin, end)
 
     def has_gap_until_end(
         self, requirement: str, cycles: int, legs: tuple[tuple[int, str], ...] = ()
@@ -249,11 +274,13 @@ def _get_overlap_start(
     return None
 
 
-def _get_transitions(dump: Dump) -> list[tuple[int, str, bool]]:
-    """The changes of the history as (cycles, key, enabled): key is a Scheduler group name for a group mask
-    change and the event id, as text, for a switch. The first mask line is the mask at initialize, or the
-    baseline of a truncated history, and is no change."""
-    transitions: list[tuple[int, str, bool]] = []
+def _get_transitions(dump: Dump) -> list[tuple[int, str, bool, frozenset[str]]]:
+    """The changes of the history as (cycles, key, enabled, proof): key is a Scheduler group name for a group
+    mask change and the event id, as text, for a switch; proof is the keys whose record after an ON change
+    shows that the ring's thread sees the new configuration. All groups share one mask word, so a record of
+    any group the same change turned on is proof for each of them. The first mask line is the mask at
+    initialize, or the baseline of a truncated history, and is no change."""
+    transitions: list[tuple[int, str, bool, frozenset[str]]] = []
     names = {
         bit: name
         for bit, (provider, name) in dump.groups.items()
@@ -262,13 +289,19 @@ def _get_transitions(dump: Dump) -> list[tuple[int, str, bool]]:
     previous: int | None = None
     for cycles, mask in dump.mask_history:
         if previous is not None:
+            turned_on = frozenset(
+                name
+                for bit, name in names.items()
+                if not previous >> bit & 1 and mask >> bit & 1
+            )
             for bit, name in names.items():
                 was, now = previous >> bit & 1, mask >> bit & 1
                 if was != now:
-                    transitions.append((cycles, name, bool(now)))
+                    transitions.append((cycles, name, bool(now), turned_on))
         previous = mask
     for cycles, event_id, enabled in dump.event_switches:
-        transitions.append((cycles, str(event_id), enabled))
+        key = str(event_id)
+        transitions.append((cycles, key, enabled, frozenset((key,))))
     return transitions
 
 
@@ -277,13 +310,15 @@ def _get_ring_off(
 ) -> dict[tuple[int, str], tuple[list[int], list[int]]]:
     """The per-ring intervals of each requirement around its changes. A probe does not synchronize with the
     change: right after an ON change at C it may still see the old configuration, so a ring counts as
-    covered only from its first record of that group or event at or after C; right before an OFF change, a
-    probe with an earlier TSC may already see the new one, so [C - the ring's largest backward TSC step, C]
-    is unknown on the ring."""
+    covered only from its first record at or after C that shows the new one (a record of the group or
+    event, or of another group the change turned on); right before an OFF change, a probe with an earlier
+    TSC may already see the new one, so [C - the ring's largest backward TSC step, C] is unknown on the
+    ring."""
     transitions = _get_transitions(dump)
     if not transitions:
         return {}
-    keys = {key for _, key, _ in transitions}
+    keys = {key for _, key, _, _ in transitions}
+    keys |= {key for _, _, _, proof in transitions for key in proof}
     ring_off: dict[tuple[int, str], tuple[list[int], list[int]]] = {}
     for ring, records in enumerate(dump.rings):
         # The sorted cycles of the records of each changed group and event in this ring.
@@ -298,11 +333,15 @@ def _get_ring_off(
             key_cycles.sort()
         allowance = _get_backward_step(records)
         intervals_of: dict[str, list[tuple[int, int]]] = {}
-        for cycles, key, enabled in transitions:
+        for cycles, key, enabled, proof in transitions:
             if enabled:
-                found = cycles_of[key]
-                index = bisect.bisect_left(found, cycles)
-                interval = (cycles, found[index] if index < len(found) else NEVER)
+                first = NEVER
+                for proof_key in proof:
+                    found = cycles_of[proof_key]
+                    index = bisect.bisect_left(found, cycles)
+                    if index < len(found):
+                        first = min(first, found[index])
+                interval = (cycles, first)
             else:
                 interval = (max(0, cycles - allowance), cycles + 1)
             intervals_of.setdefault(key, []).append(interval)
@@ -315,6 +354,25 @@ def _get_ring_off(
             if intervals:
                 ring_off[(ring, requirement)] = _merge_intervals(intervals)
     return ring_off
+
+
+def _get_any_ring_off(
+    dump: Dump,
+    ring_off: dict[tuple[int, str], tuple[list[int], list[int]]],
+    legs: dict[str, str],
+) -> tuple[list[int], list[int]]:
+    """The union over the rings of their unknown intervals for each leg (by the role of its records) whose
+    records the ring writes: there the ring may have dropped an intervening record of a pair whose ends lie
+    on other rings. A ring that wrote no record of a role in the dump is taken to write none.
+    """
+    intervals: list[tuple[int, int]] = []
+    for ring, records in enumerate(dump.rings):
+        roles = {record.event.role for record in records}
+        for role, leg in legs.items():
+            if role in roles:
+                starts, ends = ring_off.get((ring, leg), ([], []))
+                intervals += zip(starts, ends)
+    return _merge_intervals(intervals)
 
 
 @dataclass(slots=True, eq=False)
@@ -875,7 +933,11 @@ class _Pairing:
                 ((enqueue.buffer, "enqueue"), (record.buffer, "dequeue")),
             ):
                 quality = "cut"
-            elif not self.is_retained(enqueue) or _is_tie(enqueue, record):
+            elif (
+                not self.is_retained(enqueue)
+                or _is_tie(enqueue, record)
+                or self.coverage.has_any_ring_gap("wait", enqueue.cycles, record.cycles)
+            ):
                 quality = "ambiguous"
             else:
                 quality = "ok"
@@ -913,8 +975,12 @@ class _Pairing:
             ((matched.enqueue.buffer, "io_enqueue"), (record.buffer, "io_complete")),
         ):
             matched.quality = "cut"
-        elif not self.is_io_retained(matched.enqueue) or _is_tie(
-            matched.enqueue, record
+        elif (
+            not self.is_io_retained(matched.enqueue)
+            or _is_tie(matched.enqueue, record)
+            or self.coverage.has_any_ring_gap(
+                "io", matched.enqueue.cycles, record.cycles
+            )
         ):
             matched.quality = "ambiguous"
         else:
@@ -949,7 +1015,9 @@ def _pair_across_rings(facts: Facts, dump: Dump) -> None:
             "io", op.enqueue.cycles, ((op.enqueue.buffer, "io_enqueue"),)
         ):
             op.quality = "cut"
-        elif not pairing.is_io_retained(op.enqueue):
+        elif not pairing.is_io_retained(op.enqueue) or coverage.has_any_ring_gap(
+            "io", op.enqueue.cycles, coverage.end
+        ):
             op.quality = "ambiguous"
         else:
             op.quality = "right_open"
@@ -958,7 +1026,9 @@ def _pair_across_rings(facts: Facts, dump: Dump) -> None:
             "wait", enqueue.cycles, ((enqueue.buffer, "enqueue"),)
         ):
             quality = "cut"
-        elif not pairing.is_retained(enqueue):
+        elif not pairing.is_retained(enqueue) or coverage.has_any_ring_gap(
+            "wait", enqueue.cycles, coverage.end
+        ):
             quality = "ambiguous"
         else:
             quality = "right_open"

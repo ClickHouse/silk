@@ -744,8 +744,9 @@ def check_synthetic_facts(dump: Dump, facts: Facts) -> None:
     check(
         wait_g.waker is None
         and wait_g.waker_quality == "unknown"
-        and wait_g.quality == "ok",
-        "an enqueue after the cut gets no waker, the waker is unknown, and the wait itself stays ok",
+        and wait_g.quality == "ambiguous",
+        "an enqueue after the cut gets no waker, the waker is unknown, and the wait is ambiguous: ring 4 "
+        "shows no FIBER record between FIBER turning on and the run, so it may have dropped one",
     )
     check(
         facts.actor[find(dump, 4, 36).eid] is None and run_m.quality == "cut",
@@ -1094,8 +1095,8 @@ def check_perfetto_window(dump: Dump, facts: Facts, workdir: str) -> None:
 
 
 # Fibers of the attribution dump.
-F1, Q1, J, W1, K1, T1, O1, Q2, X1, P2, T2, V2, S2 = (
-    make_fiber(3, counter) for counter in range(1, 14)
+F1, Q1, J, W1, K1, T1, O1, Q2, X1, P2, T2, V2, S2, L0, L1 = (
+    make_fiber(3, counter) for counter in range(1, 16)
 )
 PROXY_KIND = 4
 FUTURE7, FUTURE8, FUTURE9 = 0x7700, 0x7800, 0x7900
@@ -1117,6 +1118,8 @@ def build_attribution_rings() -> (
         encode(1700, 0, "FiberRun", [W1, 0]),
         encode(1710, 0, "FiberWakeWhileSuspending", [J]),
         encode(1720, 0, "FiberSwitchOut", [W1, CALLBACK]),
+        encode(3460, 0, "FiberRun", [L0, 0]),
+        encode(3470, 0, "FiberSwitchOut", [L0, CALLBACK]),
     ]
     ring1 = [
         encode(1000, 1, "ThreadAttach", [11, 1, SCHEDULER], "Trace"),
@@ -1143,6 +1146,8 @@ def build_attribution_rings() -> (
         encode(2300, 1, "FiberRun", [X1, 1]),
         encode(2310, 1, "FiberSwitchOut", [X1, CALLBACK]),
         encode(2350, 1, "FiberEnqueue", [X1, 1, 1, 0]),
+        encode(3460, 1, "FiberRun", [L1, 1]),
+        encode(3470, 1, "FiberSwitchOut", [L1, CALLBACK]),
     ]
     ring2 = [
         encode(1000, 2, "ThreadAttach", [12, 2, SCHEDULER], "Trace"),
@@ -1377,6 +1382,55 @@ def check_attribution(workdir: str) -> None:
             )
 
 
+IO_GROUP_BIT = 1
+
+
+def check_other_ring_gap(workdir: str) -> None:
+    """IO turns on at 100. Ring 0 records an enqueue at 210, ring 2 (showing IO from 150) the completion at
+    300; ring 1, still on
+    the old mask until its first IO record at 500, may have dropped a completion and a re-enqueue between.
+    """
+    future = 0x7A00
+
+    def make_rings(
+        with_ring_1: bool,
+    ) -> list[tuple[tuple[int, int, int, int, int, int, int], list[bytes]]]:
+        rings = [
+            (
+                (0, 64, 0, 20, 0, SCHEDULER, 0),
+                encode(210, 0, "IoEnqueue", [future, 0, 1, 3]),
+            ),
+            (
+                (0, 64, 0, 21, 1, SCHEDULER, 0),
+                encode(500, 1, "IoComplete", [0x7B00, 1, 0]),
+            ),
+            (
+                (0, 64, 0, 22, 2, SCHEDULER, 0),
+                encode(150, 2, "IoComplete", [0x7C00, 2, 0])
+                + encode(300, 2, "IoComplete", [future, 0, 0]),
+            ),
+        ]
+        if not with_ring_1:
+            rings[1] = ((0, 64, 0, 21, 1, SCHEDULER, 0), [])
+        return rings
+
+    lines = [
+        f"mask 0 {ALL_GROUPS & ~(1 << IO_GROUP_BIT)}",
+        f"mask 100 {ALL_GROUPS}",
+        "snapshot 1000",
+    ]
+    qualities = []
+    for with_ring_1 in (True, False):
+        path = os.path.join(workdir, "other-ring.trace")
+        write_dump(path, make_rings(with_ring_1), lines)
+        facts = build_facts(read_dump(path))
+        qualities.append([op.quality for op in facts.io_ops if op.future == future])
+    check(
+        qualities == [["ambiguous"], ["ok"]],
+        f"an IO pair is ambiguous while another ring that writes IO records may still drop them ({qualities})",
+    )
+
+
 def check_robust_decoding(workdir: str) -> None:
     path = os.path.join(workdir, "bad.trace")
     rings = build_synthetic_rings()
@@ -1521,6 +1575,7 @@ def check_synthetic(workdir: str) -> None:
     check_synthetic_readers(dump, facts, workdir)
     check_perfetto_window(dump, facts, workdir)
     check_attribution(workdir)
+    check_other_ring_gap(workdir)
     check_robust_decoding(workdir)
 
 
