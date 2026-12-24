@@ -17,7 +17,9 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <linux/membarrier.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
 
 namespace silk
 {
@@ -482,17 +484,67 @@ void Tracer::stopCapture() noexcept
 
 void Tracer::changeGroups(uint64_t setMask, uint64_t clearMask, bool startsCapture) noexcept
 {
-    std::lock_guard lock(state.providerLock);
-    uint64_t groupMask = (state.groupMask.load(std::memory_order_relaxed) & ~clearMask) | setMask;
-    uint64_t cycles = Tsc::getCycles();
-
-    if (startsCapture)
+    uint32_t index = 0;
     {
-        state.captureStartCycles = cycles;
+        std::lock_guard lock(state.providerLock);
+        uint64_t groupMask = (state.groupMask.load(std::memory_order_relaxed) & ~clearMask) | setMask;
+        uint64_t cycles = Tsc::getCycles();
+
+        if (startsCapture)
+        {
+            state.captureStartCycles = cycles;
+        }
+
+        index = state.maskChangeCount;
+        recordChange(cycles, groupMask, detail::TraceChangeKind::GROUPS, 0);
+        state.groupMask.store(groupMask, std::memory_order_relaxed);
     }
 
-    recordChange(cycles, groupMask, detail::TraceChangeKind::GROUPS, 0);
-    state.groupMask.store(groupMask, std::memory_order_relaxed);
+    publishChanges(index, index + 1);
+}
+
+// Run a full memory barrier on every thread of the process, so each later load of the group mask or the event
+// switches sees the stores before it; false when the kernel offers no way to.
+static bool fenceAllThreads() noexcept
+{
+    static std::atomic<bool> registered{};
+    if (!registered.load(std::memory_order_acquire))
+    {
+        long r = ::syscall(SYS_membarrier, MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED, 0, 0);
+        registered.store(r == 0, std::memory_order_release);
+    }
+
+    if (registered.load(std::memory_order_acquire))
+    {
+        long r = ::syscall(SYS_membarrier, MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0, 0);
+        if (!r)
+        {
+            return true;
+        }
+    }
+
+    long r = ::syscall(SYS_membarrier, MEMBARRIER_CMD_GLOBAL, 0, 0);
+    return r == 0;
+}
+
+void Tracer::publishChanges(uint32_t first, uint32_t end) noexcept
+{
+    if (first == end || !fenceAllThreads())
+    {
+        return;
+    }
+
+    uint64_t publishedCycles = Tsc::getCycles();
+    std::lock_guard lock(state.providerLock);
+
+    // An entry that newer changes pushed out of the history is gone; a destroy in between reset the count.
+    for (uint32_t index = first; index < end && index < state.maskChangeCount; ++index)
+    {
+        if (state.maskChangeCount - index <= detail::TraceState::MASK_HISTORY_SIZE)
+        {
+            state.maskHistory[index % detail::TraceState::MASK_HISTORY_SIZE].publishedCycles = publishedCycles;
+        }
+    }
 }
 
 void Tracer::recordChange(uint64_t cycles, uint64_t groupMask, detail::TraceChangeKind kind, uint16_t eventId) noexcept
@@ -500,6 +552,7 @@ void Tracer::recordChange(uint64_t cycles, uint64_t groupMask, detail::TraceChan
     detail::TraceMaskChange & change = state.maskHistory[state.maskChangeCount % detail::TraceState::MASK_HISTORY_SIZE];
     change.cycles = cycles;
     change.groupMask = groupMask;
+    change.publishedCycles = 0;
     change.eventId = eventId;
     change.kind = kind;
     ++state.maskChangeCount;
@@ -573,35 +626,48 @@ int Tracer::parseGroups(std::string_view names, uint64_t * groupMask, Error * er
 
 int Tracer::setEvents(std::string_view names, bool enabled, Error * error) noexcept
 {
-    std::lock_guard lock(state.providerLock);
-
-    // Check every name first, so a bad list changes nothing.
-    for (std::string_view rest = names; !rest.empty();)
+    uint32_t first = 0;
+    uint32_t end = 0;
     {
-        size_t comma = rest.find(',');
-        std::string_view name = rest.substr(0, comma);
-        rest = comma == std::string_view::npos ? std::string_view() : rest.substr(comma + 1);
+        std::lock_guard lock(state.providerLock);
 
-        if (!name.empty())
+        // Check every name first, so a bad list changes nothing.
+        for (std::string_view rest = names; !rest.empty();)
         {
-            SILK_CHECK_BOOL(
-                switchEvents(name, enabled, false, 0), EINVAL, error, "could not find trace event '%.*s'", int(name.size()), name.data());
+            size_t comma = rest.find(',');
+            std::string_view name = rest.substr(0, comma);
+            rest = comma == std::string_view::npos ? std::string_view() : rest.substr(comma + 1);
+
+            if (!name.empty())
+            {
+                SILK_CHECK_BOOL(
+                    switchEvents(name, enabled, false, 0),
+                    EINVAL,
+                    error,
+                    "could not find trace event '%.*s'",
+                    int(name.size()),
+                    name.data());
+            }
         }
+
+        uint64_t cycles = Tsc::getCycles();
+        first = state.maskChangeCount;
+
+        for (std::string_view rest = names; !rest.empty();)
+        {
+            size_t comma = rest.find(',');
+            std::string_view name = rest.substr(0, comma);
+            rest = comma == std::string_view::npos ? std::string_view() : rest.substr(comma + 1);
+
+            if (!name.empty())
+            {
+                switchEvents(name, enabled, true, cycles);
+            }
+        }
+        end = state.maskChangeCount;
     }
 
-    uint64_t cycles = Tsc::getCycles();
-
-    for (std::string_view rest = names; !rest.empty();)
-    {
-        size_t comma = rest.find(',');
-        std::string_view name = rest.substr(0, comma);
-        rest = comma == std::string_view::npos ? std::string_view() : rest.substr(comma + 1);
-
-        if (!name.empty())
-        {
-            switchEvents(name, enabled, true, cycles);
-        }
-    }
+    publishChanges(first, end);
     return 0;
 }
 
@@ -1136,9 +1202,11 @@ __attribute__((used)) int Tracer::dump(int fd, Error * error) noexcept
     // A history that lost its oldest entries starts with the group mask of the oldest one it kept.
     if (config.changeCount && config.changes[0].kind != detail::TraceChangeKind::GROUPS)
     {
+        // A baseline, not a change: it is published at its own time.
         writeDumpText(&stream, "mask");
         writeDumpNumber(&stream, config.changes[0].cycles);
         writeDumpNumber(&stream, config.changes[0].groupMask);
+        writeDumpNumber(&stream, config.changes[0].cycles);
         writeDumpText(&stream, "\n");
     }
     for (uint32_t i = 0; i < config.changeCount; ++i)
@@ -1150,12 +1218,14 @@ __attribute__((used)) int Tracer::dump(int fd, Error * error) noexcept
             writeDumpNumber(&stream, change.cycles);
             writeDumpNumber(&stream, change.eventId);
             writeDumpNumber(&stream, uint32_t(change.kind == detail::TraceChangeKind::EVENT_ON));
+            writeDumpNumber(&stream, change.publishedCycles);
         }
         else
         {
             writeDumpText(&stream, "mask");
             writeDumpNumber(&stream, change.cycles);
             writeDumpNumber(&stream, change.groupMask);
+            writeDumpNumber(&stream, change.publishedCycles);
         }
         writeDumpText(&stream, "\n");
     }

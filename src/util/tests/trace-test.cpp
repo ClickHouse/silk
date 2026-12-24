@@ -17,7 +17,9 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+#include <linux/membarrier.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
 
 namespace traceapp
 {
@@ -842,7 +844,21 @@ TEST_F(TraceTestFixture, DumpsTheMaskHistoryAndTheCapture)
     {
         unsigned long long cycles;
         unsigned long long mask;
-        sscanf(result.schema.c_str() + position, "mask %llu %llu", &cycles, &mask);
+        unsigned long long published;
+        int parsed = sscanf(result.schema.c_str() + position, "mask %llu %llu %llu", &cycles, &mask, &published);
+        ASSERT_EQ(parsed, 3);
+
+        // The change is published after every thread was fenced, so no earlier than the change itself; zero only
+        // where the kernel cannot fence the process.
+        long supported = ::syscall(SYS_membarrier, MEMBARRIER_CMD_QUERY, 0, 0);
+        if (supported > 0)
+        {
+            ASSERT_GE(published, cycles);
+        }
+        else
+        {
+            ASSERT_EQ(published, 0u);
+        }
         maskCycles.push_back(cycles);
         masks.push_back(mask);
         ++position;
@@ -850,7 +866,8 @@ TEST_F(TraceTestFixture, DumpsTheMaskHistoryAndTheCapture)
     position = result.schema.find("capture ");
     ASSERT_NE(position, std::string::npos);
     unsigned long long cycles;
-    sscanf(result.schema.c_str() + position, "capture %llu", &cycles);
+    int parsed = sscanf(result.schema.c_str() + position, "capture %llu", &cycles);
+    ASSERT_EQ(parsed, 1);
     captureCycles = cycles;
 
     uint64_t small = TraceTest::Small::GROUP_MASK;

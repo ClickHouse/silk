@@ -296,7 +296,10 @@ def _run_mask_tests():
     size = history.type.range()[1] + 1
     change = history[count_before % size]
     _check(
-        int(state["maskChangeCount"]) == count_before + 1 and int(change["groupMask"]) == 9 and int(change["kind"]) == 0,
+        int(state["maskChangeCount"]) == count_before + 1
+        and int(change["groupMask"]) == 9
+        and int(change["kind"]) == 0
+        and int(change["publishedCycles"]) == int(change["cycles"]),
         "fiber-trace-groups: records the change in the tracer's history",
         dump=out,
     )

@@ -1846,14 +1846,20 @@ def _trace_history_lines(state, newest):
         size = history.type.range()[1] + 1
         count = int(count)
         for i, change in zip(range(max(0, count - size), count), entries):
-            newest = max(newest, int(change["cycles"]))
+            cycles = int(change["cycles"])
+            newest = max(newest, cycles)
             kind = int(change["kind"]) if switches else 0
+            # The TSC by which every thread saw the change, when the binary records it; 0 is unproven.
+            published = _trace_field(change, "publishedCycles")
+            suffix = " %d" % int(published) if published is not None else ""
             if kind == 0:
-                lines.append("mask %d %d" % (int(change["cycles"]), int(change["groupMask"])))
+                lines.append("mask %d %d%s" % (cycles, int(change["groupMask"]), suffix))
                 continue
             if i == count - size:
-                lines.append("mask %d %d" % (int(change["cycles"]), int(change["groupMask"])))
-            lines.append("switch %d %d %d" % (int(change["cycles"]), int(change["eventId"]), int(kind == 1)))
+                # The baseline of a truncated history is no change: it is published at its own TSC.
+                baseline = " %d" % cycles if published is not None else ""
+                lines.append("mask %d %d%s" % (cycles, int(change["groupMask"]), baseline))
+            lines.append("switch %d %d %d%s" % (cycles, int(change["eventId"]), int(kind == 1), suffix))
         if switches and count > size:
             lines.append("history-truncated")
         missing = _trace_field(state, "missingBufferCount")
@@ -1914,7 +1920,9 @@ def _trace_record_mask(state, mask):
     newest = max([_trace_get_newest_cycles(list(_trace_buffers(state)))] + [int(entry["cycles"]) for entry in entries])
     cycles = max(newest + 1, _trace_read_tsc() or 0)
     writes = []
-    for name, value in (("cycles", cycles), ("groupMask", mask), ("eventId", 0), ("kind", 0)):
+    # Every thread is stopped, so every thread sees the new mask when it resumes: published at the stamp.
+    fields = (("cycles", cycles), ("groupMask", mask), ("eventId", 0), ("kind", 0), ("publishedCycles", cycles))
+    for name, value in fields:
         field = _trace_field(change, name)
         if field is not None:
             writes.append((int(field.address), value.to_bytes(field.type.sizeof, "little")))

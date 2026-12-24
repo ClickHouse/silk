@@ -191,6 +191,11 @@ struct TraceMaskChange
     uint64_t cycles = 0;
     /** Group mask from then on; the unchanged mask for an event switch. */
     uint64_t groupMask = 0;
+    /**
+     * TSC cycles after every thread of the process was made to see the change: a probe that checks its group or
+     * switch later sees the new state. Zero until then, or when the process could not be fenced.
+     */
+    uint64_t publishedCycles = 0;
     /** Event id of an EVENT_ON or EVENT_OFF change. */
     uint16_t eventId = 0;
     /** A group mask change, or the switch of one event. */
@@ -412,6 +417,12 @@ private:
 
     /** Add an entry to the history; providerLock is held. */
     static void recordChange(uint64_t cycles, uint64_t groupMask, detail::TraceChangeKind kind, uint16_t eventId) noexcept;
+
+    /**
+     * Make every thread see the changes recorded as history entries [first, end), then stamp them published. Called
+     * without providerLock, since the fence can take milliseconds.
+     */
+    static void publishChanges(uint32_t first, uint32_t end) noexcept;
 
     /**
      * Find the events of one name of a setEvents list, and with apply switch them and record each switch that
