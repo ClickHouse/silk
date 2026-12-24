@@ -42,6 +42,10 @@ SILK_TRACE_DECLARE_PROVIDER(Trace, 0xF000, SILK_TRACE_TRACER_GROUPS, SILK_TRACE_
 static constexpr uint16_t SCHEDULER_PAGE = 0x0000;
 static constexpr uint16_t TRACER_PAGE = 0xF000;
 
+/** Provider and group names of silk's own providers; an application cannot take them, whenever it registers. */
+static constexpr const char * SILK_PROVIDER_NAMES[] = {"Scheduler", "Trace"};
+static constexpr const char * SILK_GROUP_NAMES[] = {"FIBER", "IO", "SYNC", "SCHED", "WIDTH", "TRACE"};
+
 //
 // Thread binding.
 //
@@ -53,6 +57,8 @@ struct TraceThreadState
     detail::TraceBuffer * buffer = nullptr;
     /** Tracer generation the binding belongs to; zero = unbound. */
     uint64_t generation = 0;
+    /** Set once the thread-exit cleanup returned the buffer; later events of the thread are dropped. */
+    bool exited = false;
 };
 
 /** The calling thread's binding. Read only behind the out-of-line Tracer::getThreadBuffer. */
@@ -67,7 +73,10 @@ struct TraceThreadSlot
 
 TraceThreadSlot::~TraceThreadSlot() noexcept
 {
+    // A thread-local destructor that runs after this one may still emit: it must not bind a buffer that
+    // nothing would return.
     Tracer::detachThread();
+    threadState.exited = true;
 }
 
 // Always recorded: the readout splits a reused buffer between its owners at this record.
@@ -784,6 +793,35 @@ int Tracer::addProvider(TraceProvider * provider, bool silkProvider, Error * err
     int r = checkProviderNames(provider, error);
     SILK_CHECK_ERROR(r, error, "could not register trace provider %s", provider->name);
 
+    // Silk's names are reserved before its providers register, so registration order does not matter.
+    for (const char * name : SILK_PROVIDER_NAMES)
+    {
+        SILK_CHECK_BOOL(
+            silkProvider || !isNameEqual(name, provider->name),
+            EINVAL,
+            error,
+            "could not register trace provider %s: the name belongs to silk",
+            provider->name);
+    }
+
+    for (uint32_t i = 0; i < provider->groupCount; ++i)
+    {
+        bool reserved = false;
+        for (const char * name : SILK_GROUP_NAMES)
+        {
+            reserved = reserved || isNameEqual(name, provider->groups[i].name);
+        }
+
+        SILK_ASSERT(!silkProvider || reserved, "silk trace group %s is missing from the reserved names", provider->groups[i].name);
+        SILK_CHECK_BOOL(
+            silkProvider || !reserved,
+            EINVAL,
+            error,
+            "could not register trace provider %s: group name %s belongs to silk",
+            provider->name,
+            provider->groups[i].name);
+    }
+
     for (uint32_t i = 0; i < provider->groupCount; ++i)
     {
         uint8_t bit = provider->groups[i].bit;
@@ -943,6 +981,12 @@ __attribute__((noinline)) detail::TraceBuffer * Tracer::getThreadBuffer() noexce
 
 detail::TraceBuffer * Tracer::attachExternalThread() noexcept
 {
+    // Checked before threadSlot is touched: after the exit cleanup it is already destroyed.
+    if (threadState.exited)
+    {
+        return nullptr;
+    }
+
     static thread_local TraceThreadSlot threadSlot;
     SILK_UNUSED(threadSlot);
 

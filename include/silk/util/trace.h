@@ -356,7 +356,7 @@ public:
      * after initialize; registering a provider again does nothing. EINVAL when its idBase is not a page start, its
      * events overflow the page or it is one of silk's pages 0x0000 and 0xF000, a group bit is out of range (an
      * application uses bits FIRST_APPLICATION_GROUP to 63) or it declares a group twice; EEXIST when its page, a
-     * group bit or a group name is taken.
+     * group bit or a group name is taken. Silk's provider and group names are refused even before silk registers.
      */
     static int registerProvider(TraceProvider * provider, Error * error) noexcept;
 

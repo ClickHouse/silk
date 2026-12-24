@@ -98,6 +98,17 @@ namespace other
 SILK_TRACE_DECLARE_PROVIDER(TraceTest, 0xB000, TRACE_SAME_NAME_GROUPS, TRACE_SAME_NAME_EVENTS)
 } // namespace other
 
+// Application providers that take silk's provider or group names on application pages and bits.
+#define TRACE_SILK_NAME_GROUPS(GROUP) GROUP(SILKNAME, 52)
+#define TRACE_SILK_NAME_EVENTS(EVENT) EVENT(SilkName, SILKNAME, (), ())
+namespace impostor
+{
+SILK_TRACE_DECLARE_PROVIDER(Scheduler, 0xC000, TRACE_SILK_NAME_GROUPS, TRACE_SILK_NAME_EVENTS)
+} // namespace impostor
+#define TRACE_FIBER_GROUP_GROUPS(GROUP) GROUP(fiber, 53)
+#define TRACE_FIBER_GROUP_EVENTS(EVENT) EVENT(FiberGroup, fiber, (), ())
+SILK_TRACE_DECLARE_PROVIDER(TraceFiberGroup, 0xD000, TRACE_FIBER_GROUP_GROUPS, TRACE_FIBER_GROUP_EVENTS)
+
 // Application providers on silk's pages: refused whatever their name.
 #define TRACE_SILK_PAGE_GROUPS(GROUP) GROUP(SILKPAGE, 44)
 #define TRACE_SILK_PAGE_EVENTS(EVENT) EVENT(SilkPage, SILKPAGE, (), ())
@@ -321,6 +332,44 @@ TEST_F(TraceTestFixture, ExitedThreadReturnsItsBuffer)
     }
 }
 
+/** A thread-local object whose destructor emits an event after the tracer's exit cleanup. */
+struct TraceLateWriter
+{
+    /** Emit an event at thread exit. */
+    ~TraceLateWriter() noexcept;
+};
+
+TraceLateWriter::~TraceLateWriter() noexcept
+{
+    SILK_TRACE(TraceTest, Sequence, 2);
+}
+
+TEST_F(TraceTestFixture, ThreadExitDropsLaterEvents)
+{
+#if defined(SILK_TRACE_DISABLED)
+    GTEST_SKIP() << "trace probes are compiled out";
+#endif
+
+    start(16, 1, ALL_TEST_GROUPS);
+
+    std::thread writer(
+        []
+        {
+            // Constructed before the first probe, so it is destroyed after the cleanup that returns the ring.
+            static thread_local TraceLateWriter lateWriter;
+            SILK_UNUSED(lateWriter);
+            SILK_TRACE(TraceTest, Sequence, 1);
+        });
+    writer.join();
+
+    // The ring went back to the pool and stayed there: this thread takes it.
+    SILK_TRACE(TraceTest, Sequence, 3);
+    ASSERT_EQ(Tracer::getMissingBufferCount(), 0u);
+    TestDump result = dump();
+    const TestBuffer * buffer = findThreadBuffer(result, getThreadId());
+    ASSERT_TRUE(buffer);
+}
+
 TEST_F(TraceTestFixture, ExitedThreadStaysTheOwnerOfItsBuffer)
 {
 #if defined(SILK_TRACE_DISABLED)
@@ -494,6 +543,14 @@ TEST_F(TraceTestFixture, RegisterProviderRejectsATakenPage)
     Error sameNameError;
     r = Tracer::registerProvider(&other::TraceTest::provider, &sameNameError);
     ASSERT_EQ(r, EEXIST);
+
+    // Silk's names are refused even before silk's providers register.
+    Error silkNameError;
+    r = Tracer::registerProvider(&impostor::Scheduler::provider, &silkNameError);
+    ASSERT_EQ(r, EINVAL);
+    Error silkGroupError;
+    r = Tracer::registerProvider(&TraceFiberGroup::provider, &silkGroupError);
+    ASSERT_EQ(r, EINVAL);
 
     // Registering the same provider again does nothing.
     r = Tracer::registerProvider(&TraceTest::provider, &error);
