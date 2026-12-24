@@ -205,6 +205,9 @@ class Dump:
     groups: dict[int, tuple[str, str]] = field(default_factory=dict)
     mask_history: list[tuple[int, int]] = field(default_factory=list)
     event_switches: list[tuple[int, int, bool]] = field(default_factory=list)
+    # The TSC by which every thread saw each mask_history and event_switches entry; 0 when not proven.
+    mask_published: list[int] = field(default_factory=list)
+    switch_published: list[int] = field(default_factory=list)
     disabled_events: set[int] = field(default_factory=set)
     disabled_overflow: bool = False
     anchor_realtime_ns: int = 0
@@ -299,11 +302,13 @@ def _parse_schema(lines: list[str], dump: Dump) -> dict[int, Event]:
                 event.args.append(_parse_arg(words))
             elif words[0] == "mask":
                 dump.mask_history.append((int(words[1]), int(words[2])))
+                dump.mask_published.append(int(words[3]) if len(words) > 3 else 0)
                 dump.history_entries += 1
             elif words[0] == "switch":
                 dump.event_switches.append(
                     (int(words[1]), int(words[2]), words[3] != "0")
                 )
+                dump.switch_published.append(int(words[4]) if len(words) > 4 else 0)
                 dump.history_entries += 1
             elif words[0] == "disabled":
                 dump.disabled_events.add(int(words[1]))
@@ -827,8 +832,9 @@ def compute_stats(dump: Dump, facts: "Facts", selection: "Selection") -> list[st
         )
     if dump.missing_buffers:
         lines.append(
-            f"missing buffers: {dump.missing_buffers:,} threads found no free ring; their events are not in the "
-            "dump, so an enqueue outside a run has an unknown waker"
+            f"warning: {dump.missing_buffers:,} threads found no free trace ring, so their events are not in the "
+            "dump: any of them may have run, enqueued or issued IO for a fiber unseen, so every ready wait and IO "
+            "pair is ambiguous and not counted; raise traceExternalBuffers or reserve more rings"
         )
     for bound, pairs in (
         (facts.complete_from, "ready waits"),

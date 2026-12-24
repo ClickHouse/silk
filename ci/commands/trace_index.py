@@ -25,7 +25,7 @@ from ci.commands.trace import (
 )
 from ci.commands.trace_facts import Facts, Run, build_facts
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 # The derived tables, their grain, and what each column means. Stored in the doc table, printed by schema.
 DOCS: dict[str, tuple[str, dict[str, str]]] = {
@@ -82,6 +82,10 @@ DOCS: dict[str, tuple[str, dict[str, str]]] = {
             "group_names": "names of the enabled groups",
             "type_id": "the event of a switch; joins event_type, whose disabled column has its state at the dump",
             "enabled": "1 when the switch turned the event on, 0 off; NULL for a group change",
+            "published_ns": "the time by which every thread saw the change; the coverage of what it changed is "
+            "unknown from ts_ns to then on every ring. NULL when not proven: then a ring counts as covered only "
+            "from its first record showing the change, and every ring whose owner can write a pair's records "
+            "counts",
         },
     ),
     "event_type": (
@@ -550,7 +554,7 @@ TABLES = """
     CREATE TABLE ring_epoch(epoch_id INTEGER PRIMARY KEY, ring_id INTEGER, first_slot INTEGER, kind TEXT,
                             thread_id INTEGER, processor INTEGER, attach_eid INTEGER, quality TEXT);
     CREATE TABLE mask_change(change_id INTEGER PRIMARY KEY, ts_ns INTEGER, kind TEXT, groups INTEGER,
-                             group_names TEXT, type_id INTEGER, enabled INTEGER);
+                             group_names TEXT, type_id INTEGER, enabled INTEGER, published_ns INTEGER);
     CREATE TABLE event_type(type_id INTEGER PRIMARY KEY, provider TEXT, name TEXT, grp TEXT, slots INTEGER,
                             view TEXT, disabled INTEGER);
     CREATE TABLE arg_def(type_id INTEGER, pos INTEGER, name TEXT, type TEXT, bits INTEGER, view_column TEXT,
@@ -644,16 +648,22 @@ def _write_meta(db: sqlite3.Connection, dump: Dump, facts: Facts, origin: int) -
         ],
     )
     group_names = {bit: name for bit, (_, name) in dump.groups.items()}
-    changes: list[tuple[int, str, int | None, int | None, int | None]] = [
-        (cycles, "groups", mask, None, None) for cycles, mask in dump.mask_history
+    changes: list[tuple[int, str, int | None, int | None, int | None, int]] = [
+        (cycles, "groups", mask, None, None, published)
+        for (cycles, mask), published in zip(
+            dump.mask_history, dump.mask_published + [0] * len(dump.mask_history)
+        )
     ]
     changes += [
-        (cycles, "switch", None, event_id, int(enabled))
-        for cycles, event_id, enabled in dump.event_switches
+        (cycles, "switch", None, event_id, int(enabled), published)
+        for (cycles, event_id, enabled), published in zip(
+            dump.event_switches,
+            dump.switch_published + [0] * len(dump.event_switches),
+        )
     ]
     changes.sort(key=lambda change: change[0])
     db.executemany(
-        "INSERT INTO mask_change VALUES (?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO mask_change VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         [
             (
                 change_id,
@@ -671,8 +681,16 @@ def _write_meta(db: sqlite3.Connection, dump: Dump, facts: Facts, origin: int) -
                 ),
                 event_id,
                 enabled,
+                dump.to_ns(published) - origin if published else None,
             )
-            for change_id, (cycles, kind, mask, event_id, enabled) in enumerate(changes)
+            for change_id, (
+                cycles,
+                kind,
+                mask,
+                event_id,
+                enabled,
+                published,
+            ) in enumerate(changes)
         ],
     )
 

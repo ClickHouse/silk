@@ -912,12 +912,12 @@ def check_synthetic_readers(dump: Dump, facts: Facts, workdir: str) -> None:
     )
     check(
         db.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
-        == ("4",)
+        == ("5",)
         and db.execute(
             "SELECT count(*) FROM doc WHERE object = 'verdict_link'"
         ).fetchone()
         == (3,),
-        "the index has schema version 4 and documents verdict_link",
+        "the index has schema version 5 and documents verdict_link",
     )
     check(
         db.execute(
@@ -1393,7 +1393,7 @@ def check_other_ring_gap(workdir: str) -> None:
     future = 0x7A00
 
     def make_rings(
-        with_ring_1: bool,
+        ring_1: str,
     ) -> list[tuple[tuple[int, int, int, int, int, int, int], list[bytes]]]:
         rings = [
             (
@@ -1410,7 +1410,13 @@ def check_other_ring_gap(workdir: str) -> None:
                 + encode(300, 2, "IoComplete", [future, 0, 0]),
             ),
         ]
-        if not with_ring_1:
+        if ring_1 == "silent":
+            # A scheduler ring with no IO record at all: it may still drop IO records.
+            rings[1] = (
+                (0, 64, 0, 21, 1, SCHEDULER, 0),
+                encode(500, 1, "DispatchPass", [1]),
+            )
+        elif ring_1 == "empty":
             rings[1] = ((0, 64, 0, 21, 1, SCHEDULER, 0), [])
         return rings
 
@@ -1420,14 +1426,55 @@ def check_other_ring_gap(workdir: str) -> None:
         "snapshot 1000",
     ]
     qualities = []
-    for with_ring_1 in (True, False):
+    for ring_1, extra in (
+        ("io", []),
+        ("silent", []),
+        ("empty", []),
+        ("empty", ["missing-buffers 1"]),
+    ):
         path = os.path.join(workdir, "other-ring.trace")
-        write_dump(path, make_rings(with_ring_1), lines)
+        write_dump(path, make_rings(ring_1), lines[:2] + extra + lines[2:])
         facts = build_facts(read_dump(path))
         qualities.append([op.quality for op in facts.io_ops if op.future == future])
+    for ring_1, published in (("silent", 120), ("io", 120), ("io", 250)):
+        published_lines = [
+            f"mask 0 {ALL_GROUPS & ~(1 << IO_GROUP_BIT)} 0",
+            f"mask 100 {ALL_GROUPS} {published}",
+            "snapshot 1000",
+        ]
+        path = os.path.join(workdir, "other-ring.trace")
+        write_dump(path, make_rings(ring_1), published_lines)
+        facts = build_facts(read_dump(path))
+        qualities.append([op.quality for op in facts.io_ops if op.future == future])
+    off_lines = [
+        f"mask 0 {ALL_GROUPS} 0",
+        f"mask 500 {ALL_GROUPS & ~(1 << IO_GROUP_BIT)} 520",
+        "snapshot 1000",
+    ]
+    path = os.path.join(workdir, "other-ring.trace")
+    write_dump(path, make_rings("io"), off_lines)
+    off = build_facts(read_dump(path)).coverage
     check(
-        qualities == [["ambiguous"], ["ok"]],
-        f"an IO pair is ambiguous while another ring that writes IO records may still drop them ({qualities})",
+        off.ring_off[(0, "io_enqueue")] == ([500], [521])
+        and off.ring_off[(1, "io_enqueue")] == ([500], [521]),
+        f"a published OFF change is unknown on every ring from the change to its publication "
+        f"({off.ring_off[(0, 'io_enqueue')]})",
+    )
+    check(
+        qualities
+        == [
+            ["ambiguous"],
+            ["ambiguous"],
+            ["ok"],
+            ["ambiguous"],
+            ["ok"],
+            ["ok"],
+            ["cut"],
+        ],
+        f"an IO pair is ambiguous while another ring whose owner can write IO records may drop them, a "
+        f"silent scheduler ring included, and whenever a thread found no ring; a published change leaves only "
+        f"[change, publication] unknown on every ring: a silent ring no longer counts after it, and a pair "
+        f"that overlaps it is cut ({qualities})",
     )
 
 
@@ -1532,6 +1579,19 @@ def check_robust_decoding(workdir: str) -> None:
         for wait in variant.ready_waits
         if wait.actor is None and wait.wake is None
     ]
+    check(
+        variant.ready_waits != []
+        and all(wait.quality != "ok" for wait in variant.ready_waits)
+        and all(op.quality != "ok" for op in variant.io_ops),
+        "with missing buffers, no ready wait or IO pair is ok, the same-ring ones included",
+    )
+    lines_stats = compute_stats(
+        variant_dump, variant, Selection(variant_dump, TraceParams())
+    )
+    check(
+        sum("traceExternalBuffers" in line for line in lines_stats) == 1,
+        "stats warns once about the threads without a ring",
+    )
     check(
         variant_dump.missing_buffers == 2
         and bool(outside)
