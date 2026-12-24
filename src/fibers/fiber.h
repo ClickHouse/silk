@@ -326,7 +326,9 @@ struct FiberScheduler::ProcessorState
 
     void enqueueDoorbell() noexcept;
     bool postWakeup(ProcessorState * target) noexcept;
-    void enqueueWakeup(ProcessorState * target) noexcept;
+    bool enqueueWakeup(ProcessorState * target) noexcept;
+    void ringEventFd() noexcept;
+    void requestSubmit() noexcept;
 
     template <typename Setup>
     bool enqueueIo(IoFuture * future, Setup && setup) noexcept;
@@ -348,6 +350,10 @@ struct FiberScheduler::ProcessorState
         // wakeThread() checks this before writing to eventFd so that
         // eventfd_write is only called when the thread is actually parked.
         std::atomic<bool> sleeping{};
+
+        // A thread that must not submit the ring has queued SQEs on it: the next
+        // service pass submits them. Checked by hasWork, so no park misses it.
+        std::atomic<bool> submitRequested{};
 
         // Serializes the service loop (CQ draining, sleep insertion/expiry) so
         // that steal loops on neighboring CPUs can assist without races.
@@ -409,8 +415,8 @@ struct FiberScheduler::ProcessorState
 
         // eventfd used as a wakeup doorbell by external threads and destroy; a
         // persistent IORING_OP_POLL_ADD_MULTI SQE delivers a CQE to the ring each
-        // time it becomes readable, waking io_uring_enter2. Cold: fiber wakeups
-        // travel via IORING_OP_MSG_RING instead.
+        // time it becomes readable, waking io_uring_enter2. Fiber wakeups from
+        // scheduler and worker threads travel via IORING_OP_MSG_RING instead.
         int eventFd = -1;
 
         // Flags for the idle park's io_uring_enter2.

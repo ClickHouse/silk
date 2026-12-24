@@ -5,11 +5,14 @@
 
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <string>
 #include <string_view>
+#include <thread>
+#include <vector>
 
 #include <fcntl.h>
 #include <poll.h>
@@ -24,8 +27,8 @@
 namespace silk
 {
 
-// Async IO from a non-fiber thread (proxy fiber): enqueueIo must call
-// submitIo immediately since there is no runFiber to flush the SQE.
+// Async IO from a non-fiber thread (proxy fiber): enqueueIo must have the SQE
+// submitted since there is no runFiber to flush it.
 TEST(FiberIo, asyncIoFromThread)
 {
     int fds[2];
@@ -106,6 +109,262 @@ TEST(FiberIo, thiefSubmitsIoOfBlockedProcessor)
 
     ::close(fds[0]);
     ::close(fds[1]);
+}
+
+// The kernel cancels a pending operation once the thread that submitted it has exited, so a thread that starts one
+// must not be the submitter: the operation outlives it.
+TEST(FiberIo, asyncIoOutlivesItsThread)
+{
+    int fds[2];
+    int r = ::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, fds);
+    ASSERT_EQ(r, 0);
+
+    char buf[8] = {};
+    iovec riov{buf, sizeof(buf)};
+    uint64_t bytesRead = 0;
+    FiberScheduler::IoFuture future;
+    std::thread thread([&]() noexcept { FiberScheduler::read(fds[0], &riov, 1, 0, &bytesRead, &future); });
+    thread.join();
+
+    // The read has to wait in the kernel before the data comes. A read submitted later would pass for another reason, so
+    // the pause can only hide the error, never cause one.
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+
+    ssize_t written = ::write(fds[1], "late", 4);
+    ASSERT_EQ(written, 4);
+
+    r = future.wait();
+    EXPECT_EQ(r, 0);
+    EXPECT_EQ(bytesRead, 4u);
+    EXPECT_EQ(std::string_view(buf, 4), "late");
+
+    ::close(fds[0]);
+    ::close(fds[1]);
+}
+
+// A completion callback runs on a scheduler thread without a fiber. It has to submit its operations itself: while it runs,
+// that thread serves no request to submit, so the callback would wait forever for space in a full ring. The error shows only
+// with one active CPU (run under taskset), with more of them the steal loop of another one submits the ring.
+TEST(FiberIo, callbackQueuesMoreThanTheRingHolds)
+{
+    // Enough to overflow the CQ ring as well: nothing is drained before the callback returns, and the kernel has to accept
+    // the operations nevertheless.
+    static const uint32_t OPERATIONS = FiberScheduler::Options{}.ioUringQueueSize * 16;
+
+    struct State
+    {
+        FiberScheduler::IoFuture trigger;
+        int writableFd = -1;
+        std::vector<FiberScheduler::IoFuture> polls{OPERATIONS};
+        FiberFuture queued;
+
+        static void callback(FiberFuture * future) noexcept
+        {
+            State * state = reinterpret_cast<State *>(future);
+            for (FiberScheduler::IoFuture & poll : state->polls)
+            {
+                FiberScheduler::poll(state->writableFd, POLLOUT, nullptr, &poll);
+            }
+            state->queued.set(0);
+        }
+    };
+
+    int fds[2];
+    int r = ::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, fds);
+    ASSERT_EQ(r, 0);
+
+    State state;
+    state.writableFd = fds[0];
+    FiberScheduler::poll(fds[0], POLLIN, nullptr, &state.trigger);
+    bool subscribed = state.trigger.subscribe(State::callback);
+    ASSERT_TRUE(subscribed);
+
+    ssize_t written = ::write(fds[1], "x", 1);
+    ASSERT_EQ(written, 1);
+
+    r = state.queued.wait();
+    EXPECT_EQ(r, 0);
+    for (FiberScheduler::IoFuture & poll : state.polls)
+    {
+        r = poll.wait();
+        EXPECT_EQ(r, 0);
+    }
+
+    ::close(fds[0]);
+    ::close(fds[1]);
+}
+
+// A completion callback finds the ring full of operations that a thread outside of the scheduler queued. Such a thread only asks
+// the scheduler thread to submit, and that is the thread that runs the callback: it serves no request before the callback
+// returns, so the callback has to submit the ring itself to get space in it. The error shows only with one active CPU (run
+// under taskset), with more of them the steal loop of another one submits the ring.
+struct FullRingCallback
+{
+    FiberScheduler::IoFuture trigger;
+    FiberScheduler::IoFuture pending;
+    FiberScheduler::IoFuture queued;
+    std::vector<FiberScheduler::IoFuture> fillers{FiberScheduler::Options{}.ioUringQueueSize};
+    std::atomic<bool> entered{false};
+    std::atomic<bool> filled{false};
+    bool cancel = false;
+    int writableFd = -1;
+    FiberFuture done;
+
+    static void callback(FiberFuture * future) noexcept
+    {
+        FullRingCallback * state = reinterpret_cast<FullRingCallback *>(future);
+
+        // Hold the scheduler thread until the test thread has filled the ring.
+        state->entered.store(true, std::memory_order_release);
+        state->entered.notify_one();
+        state->filled.wait(false, std::memory_order_acquire);
+
+        if (state->cancel)
+        {
+            state->pending.cancel();
+        }
+        else
+        {
+            FiberScheduler::poll(state->writableFd, POLLOUT, nullptr, &state->queued);
+        }
+
+        state->done.set(0);
+    }
+
+    static void run(bool cancel) noexcept
+    {
+        int fds[2];
+        int r = ::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, fds);
+        ASSERT_EQ(r, 0);
+
+        FullRingCallback state;
+        state.cancel = cancel;
+        state.writableFd = fds[0];
+
+        // Nothing is ever written to fds[0], so this poll ends only through the cancel.
+        if (cancel)
+        {
+            FiberScheduler::poll(fds[1], POLLIN, nullptr, &state.pending);
+        }
+
+        FiberScheduler::poll(fds[0], POLLIN, nullptr, &state.trigger);
+        bool subscribed = state.trigger.subscribe(callback);
+        ASSERT_TRUE(subscribed);
+
+        ssize_t written = ::write(fds[1], "x", 1);
+        ASSERT_EQ(written, 1);
+
+        // The callback runs after a submit, so the ring is empty now and takes exactly as many operations as it holds.
+        state.entered.wait(false, std::memory_order_acquire);
+        for (FiberScheduler::IoFuture & filler : state.fillers)
+        {
+            FiberScheduler::poll(fds[0], POLLOUT, nullptr, &filler);
+        }
+        state.filled.store(true, std::memory_order_release);
+        state.filled.notify_one();
+
+        r = state.done.wait();
+        EXPECT_EQ(r, 0);
+        for (FiberScheduler::IoFuture & filler : state.fillers)
+        {
+            r = filler.wait();
+            EXPECT_EQ(r, 0);
+        }
+
+        if (cancel)
+        {
+            r = state.pending.wait();
+            EXPECT_EQ(r, ECANCELED);
+        }
+        else
+        {
+            r = state.queued.wait();
+            EXPECT_EQ(r, 0);
+        }
+
+        ::close(fds[0]);
+        ::close(fds[1]);
+    }
+};
+
+TEST(FiberIo, callbackQueuesIntoRingThatThreadFilled)
+{
+    FullRingCallback::run(false);
+}
+
+TEST(FiberIo, callbackQueuesCancelIntoRingThatThreadFilled)
+{
+    FullRingCallback::run(true);
+}
+
+// Wakeups from a non-fiber thread share its CPU's ring with the operations of fibers. They must not submit those either.
+TEST(FiberIo, wakeupsOfExitingThreadsKeepPendingIo)
+{
+    static constexpr uint32_t ROUNDS = 2000;
+    static constexpr uint32_t READERS = 16;
+
+    struct Reader
+    {
+        int fds[2];
+        FiberFuture future;
+
+        static int fiberMain(Reader ** reader) noexcept
+        {
+            for (uint32_t i = 0; i < ROUNDS; ++i)
+            {
+                char byte;
+                uint64_t bytesRead = 0;
+                int r = FiberScheduler::read((*reader)->fds[0], &byte, 1, 0, &bytesRead);
+                if (r)
+                {
+                    return r;
+                }
+
+                EXPECT_EQ(bytesRead, 1u);
+            }
+
+            return 0;
+        }
+    };
+
+    Reader readers[READERS];
+    for (Reader & reader : readers)
+    {
+        int r = ::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, reader.fds);
+        ASSERT_EQ(r, 0);
+        r = FiberScheduler::run(Reader::fiberMain, {&reader}, &reader.future);
+        ASSERT_EQ(r, 0);
+    }
+
+    // Each round's thread starts and joins a fiber, which rings a doorbell from this thread, and then exits.
+    for (uint32_t i = 0; i < ROUNDS; ++i)
+    {
+        std::thread thread(
+            [&]() noexcept
+            {
+                FiberFuture future;
+                int r = FiberScheduler::run(+[](int *) noexcept { return 0; }, {0}, &future);
+                EXPECT_EQ(r, 0);
+                r = future.wait();
+                EXPECT_EQ(r, 0);
+            });
+
+        for (Reader & reader : readers)
+        {
+            ssize_t written = ::write(reader.fds[1], "x", 1);
+            EXPECT_EQ(written, 1);
+        }
+
+        thread.join();
+    }
+
+    for (Reader & reader : readers)
+    {
+        int r = reader.future.wait();
+        EXPECT_EQ(r, 0);
+        ::close(reader.fds[0]);
+        ::close(reader.fds[1]);
+    }
 }
 
 // Basic blocking read/write through a pipe.

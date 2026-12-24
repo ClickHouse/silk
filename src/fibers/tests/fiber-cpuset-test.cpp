@@ -100,7 +100,7 @@ TEST_F(CpuSetTest, sleepFromExcludedCoreCompletes)
 }
 
 // Blocking pipe IO driven from a proxy thread on an excluded core: enqueueIo
-// redirects the SQEs to an active home ring and force-submits them there.
+// redirects the SQEs to an active home ring and has its scheduler thread submit them.
 TEST_F(CpuSetTest, ioFromExcludedCoreCompletes)
 {
     if (excludedCpu < 0)
@@ -182,8 +182,8 @@ TEST_F(CpuSetTest, threadModeFromExcludedCoreStaysOnActiveCores)
     }
 }
 
-// setAll from an excluded core batches the wakeups through scheduleAll: the
-// doorbell SQEs are filled and submitted on the caller's home ring, and every
+// setAll from an excluded core batches the wakeups through scheduleAll: a thread
+// outside of the scheduler rings the eventfd of each parked target, and every
 // woken fiber resumes on an active core.
 TEST_F(CpuSetTest, setAllFromExcludedCoreWakesFibersOnActiveCores)
 {
