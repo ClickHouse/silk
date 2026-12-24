@@ -147,7 +147,9 @@ TEST(FiberIo, asyncIoOutlivesItsThread)
 // with one active CPU (run under taskset), with more of them the steal loop of another one submits the ring.
 TEST(FiberIo, callbackQueuesMoreThanTheRingHolds)
 {
-    static const uint32_t OPERATIONS = FiberScheduler::Options{}.ioUringQueueSize + 32;
+    // Enough to overflow the CQ ring as well: nothing is drained before the callback returns, and the kernel has to accept
+    // the operations nevertheless.
+    static const uint32_t OPERATIONS = FiberScheduler::Options{}.ioUringQueueSize * 16;
 
     struct State
     {

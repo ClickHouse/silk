@@ -775,12 +775,15 @@ bool FiberScheduler::ProcessorState::submitIoLocked(uint64_t startCycles) noexce
 
     int r = ::io_uring_submit(&ring);
 
-    // Under IORING_FEAT_NODROP the kernel returns EBUSY (EINTR/EAGAIN are likewise
-    // transient) when the CQ ring is full of unreaped completions: it refuses new
-    // SQEs whose completions it could not store. The SQEs stay queued, so defer
-    // rather than abort - the service loop drains the CQ, which schedules fibers and
-    // re-submits via handleReadyQueue. lastSubmitCycles is left stale on deferral so
-    // the staleness gate in submitIo retries promptly.
+    // EAGAIN means that the kernel could not allocate the requests, and EINTR and EBUSY
+    // are transient too. The SQEs stay queued, so defer rather than abort: the scheduler
+    // thread submits again after its next fibers and before it parks. A CQ ring full of
+    // unreaped completions does not refuse SQEs on the kernels we need (IORING_OP_MSG_RING
+    // came in 5.18): their completions go to the overflow list. EBUSY for a CQ that cannot
+    // be flushed comes only from a call that submitted nothing. So a completion callback,
+    // which runs before the drain advances the CQ, can submit in a loop until it finds
+    // space in the SQ ring. lastSubmitCycles is left stale on deferral so the staleness
+    // gate in submitIo retries promptly.
     if (r < 0)
     {
         SILK_ASSERT(r == -EBUSY || r == -EINTR || r == -EAGAIN);
