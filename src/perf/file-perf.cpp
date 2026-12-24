@@ -522,7 +522,8 @@ int main(int argc, char ** argv)
         .ioUringFlushThreshold = 1,
         .enableProfiler = cfg.printCounters,
     };
-    silk::FiberScheduler::initialize(&options);
+    r = silk::FiberScheduler::initialize(&options);
+    SILK_ASSERT(!r, "could not initialize the fiber scheduler: r=%d", r);
 
     SILK_INFO(
         "starting benchmark on: %s  size=%.1fGiB%s",

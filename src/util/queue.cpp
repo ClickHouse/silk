@@ -2,6 +2,8 @@
 
 #include <silk/util/assert.h>
 
+#include <new>
+
 namespace silk
 {
 
@@ -13,7 +15,7 @@ void QueueBase::initialize() noexcept
         return;
     }
 
-    pool = new MemoryPool();
+    pool = new (std::nothrow) MemoryPool();
     SILK_ASSERT(pool);
 }
 

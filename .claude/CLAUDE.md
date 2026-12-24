@@ -102,7 +102,7 @@ Public headers live under `include/silk/<component>/` and are included as `<silk
 
 - errno-only error model: `noexcept` + `int` errno returns; no `Result<T>`, no exceptions
 - Convention is an `int` errno return plus a trailing `silk::Error *`, driven by the `SILK_CHECK_*` macros and `SILK_SCOPE_EXIT`
-- Only the error macros push (`SILK_RETURN_ERROR` / `SILK_CHECK_ERROR` / `SILK_CHECK_BOOL`) — never call `error->push*` by hand; a bare `ENOENT` stays bare
+- Only the error macros push (`SILK_RETURN_ERROR` / `SILK_CHECK_ERROR` / `SILK_CHECK_BOOL`, and `SILK_PUSH_ERROR` where the caller goes on past the push) — never call `error->push*` by hand, nor wrap a macro in a helper whose frame then names the helper; a bare `ENOENT` stays bare
 - After a failing syscall, capture errno immediately: `int r = errno; return r;` — never return or use `errno` after any call that might clobber it
 - Log format is errno first: `r=%d`, then context, then `error.format()`
 - `silk::strerror` for errno strings (thread-safe; omit on nullptr)
@@ -110,7 +110,7 @@ Public headers live under `include/silk/<component>/` and are included as `<silk
 - Replace a `// TBD` by writing the comment — don't delete it
 - No effectful calls inside `ASSERT_*` / `EXPECT_*`, `SILK_CHECK_ERROR` / `SILK_CHECK_BOOL` — call, store in a temp, then test; a trivial side-effect-free read (`size` / `empty`, atomic `load`, a plain getter, a pure computation) may stay inline
 - Each layer validates only its own invariants — don't pre-check in the caller what the callee already enforces
-- Allocation failure is an errno path: a runtime allocation is `new (std::nothrow)` with an explicit failure path (null or ENOMEM); a throwing `new` / `std::make_unique` is a `std::terminate` in `noexcept` code and belongs only in one-time initialization (`initialize` and the constructors it runs). Only a fiber spawn in a test, a one-time initialization, or a first-use allocation on a path with no failure return may assert
+- Allocation failure is an errno path: a runtime allocation is `makeUnique` / `makeArray` / `makeArrayForOverwrite` (`memory.h`) for a `std::unique_ptr`, or `new (std::nothrow)` for any other object, with an explicit failure path (null or ENOMEM); a throwing `new` / `std::make_unique` is a `std::terminate` in `noexcept` code and belongs only in one-time initialization (`initialize` and the constructors it runs). Only a fiber spawn in a test, a one-time initialization, or a first-use allocation on a path with no failure return may assert
 - No error path for a race the stated invariant excludes — read the invariant at the state's writers first
 - Error / log messages name the operation that failed ("could not arm the doorbell"), not "Class::method failed"
 - `SILK_ASSERT` takes a printf-style message; use `SILK_FAIL(msg, ...)` for an unconditional abort — never `SILK_ERROR` paired with `SILK_ASSERT(false)`

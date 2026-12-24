@@ -13,6 +13,7 @@
 #include <silk/util/error.h>
 #include <silk/util/list.h>
 #include <silk/util/memory-pool.h>
+#include <silk/util/memory.h>
 #include <silk/util/perf.h>
 #include <silk/util/platform.h>
 #include <silk/util/queue.h>
@@ -30,7 +31,6 @@
 #include <memory>
 #include <mutex>
 #include <new>
-#include <thread>
 #include <utility>
 
 #include <cxxabi.h>
@@ -51,6 +51,8 @@ namespace silk
 
 FiberScheduler::Options FiberScheduler::options;
 FiberScheduler::SchedulerState * FiberScheduler::scheduler;
+std::atomic<uint32_t> FiberScheduler::fiberSpecificKeyCount;
+FiberSpecificDtor * FiberScheduler::fiberSpecificDtors[FIBER_SPECIFIC_KEY_COUNT];
 
 Perf::CounterGroup simpleCounters;
 
@@ -82,10 +84,10 @@ static void storeExceptionState(const CxaEhGlobals & state) noexcept
 // on every thread to list RUNNING fibers.
 thread_local Fiber * threadFiber = nullptr;
 
-// Set for the lifetime of a scheduler thread. A scheduler thread must never block
-// on the proxy path - a blocked scheduler thread stops draining its ring and wedges
-// the processor - so the proxy park fails loud when this is set.
-static thread_local bool schedulerThread = false;
+// The processor of a scheduler thread, set for its lifetime; kInvalidProcessorNumber on any other
+// thread. A scheduler thread must never block on the proxy path - a blocked scheduler thread stops
+// draining its ring and wedges the processor - so the proxy park fails loud when this is set.
+static thread_local uint16_t schedulerProcessorNumber = kInvalidProcessorNumber;
 
 Fiber::Fiber(bool isProxyFiber) noexcept
     : state(isProxyFiber ? FiberState::RUNNING : FiberState::SUSPENDED)
@@ -363,7 +365,7 @@ void Fiber::parkThread() noexcept
     // park means a completion callback or another thread-context hook issued a
     // blocking call inside the service loop - the processor would stop draining its
     // ring until someone else completes the wait.
-    SILK_ASSERT(!schedulerThread, "a completion callback blocked the scheduler thread");
+    SILK_ASSERT(schedulerProcessorNumber == kInvalidProcessorNumber, "a completion callback blocked the scheduler thread");
 
     Perf::getSimpleCounter(simpleCounters[PROXY_FIBER_PARKED]).increment();
 
@@ -397,7 +399,7 @@ static void accountRingMemoryMappings(const io_uring & ring, MemoryMapCallback *
     }
 }
 
-void FiberScheduler::ProcessorState::initialize(uint16_t cpu) noexcept
+int FiberScheduler::ProcessorState::initialize(uint16_t cpu) noexcept
 {
     SILK_ASSERT(cpu < kInvalidProcessorNumber);
     number = cpu;
@@ -405,11 +407,22 @@ void FiberScheduler::ProcessorState::initialize(uint16_t cpu) noexcept
     readyQueue.initialize(options.readyQueueCapacity);
 
     eventFd = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-    SILK_ASSERT(eventFd >= 0);
+    if (eventFd < 0)
+    {
+        int r = errno;
+        return r;
+    }
 
+    // Without CAP_IPC_LOCK the ring memory counts against RLIMIT_MEMLOCK, which all processes
+    // of the user share, so this can fail with ENOMEM.
     io_uring_params params{};
     int r = ::io_uring_queue_init_params(options.ioUringQueueSize, &ring, &params);
-    SILK_ASSERT(!r);
+    if (r < 0)
+    {
+        // destroy skips a processor with no eventfd.
+        ::close(std::exchange(eventFd, -1));
+        return -r;
+    }
 
     // The kernel queues overflowing CQEs (failing submit with EBUSY) rather than dropping completions,
     // so a transiently full CQ never silently loses one - submitIo relies on it.
@@ -433,13 +446,18 @@ void FiberScheduler::ProcessorState::initialize(uint16_t cpu) noexcept
 
     if (options.enableProfiler)
     {
-        profiler = std::make_unique<Profiler>();
+        profiler = makeUnique<Profiler>();
+        if (!profiler)
+        {
+            return ENOMEM;
+        }
     }
 
     uint64_t nowCycles = Tsc::getCycles();
     lastServiceCycles.store(nowCycles, std::memory_order_relaxed);
     lastSubmitCycles.store(nowCycles, std::memory_order_relaxed);
     windowStartCycles = nowCycles;
+    return 0;
 }
 
 void FiberScheduler::ProcessorState::destroy() noexcept
@@ -461,16 +479,23 @@ FiberId FiberScheduler::ProcessorState::allocateFiberId(uint8_t category) noexce
     return fiberId;
 }
 
-void FiberScheduler::ProcessorState::profileEvent(ProfileEventKind kind, uint8_t category, uint64_t durationCycles) noexcept
+// noinline: a fiber can move to another thread between two calls, so each call must read
+// schedulerProcessorNumber of the current thread and not reuse a thread pointer cached by the caller.
+__attribute__((noinline)) void FiberScheduler::profileEvent(ProfileEventKind kind, uint8_t category, uint64_t durationCycles) noexcept
 {
-    ProfileEvent event;
-    event.duration = durationCycles;
-    event.category = category;
-    event.kind = static_cast<uint8_t>(kind);
-
-    if (!profiler->enqueue(event))
+    // Each ring has one producer, also when a thief runs the service loop of a victim. reportLatency
+    // merges all rings, so the ring only decides which CPU counts an overflow and which events it drops.
+    if (schedulerProcessorNumber != kInvalidProcessorNumber)
     {
-        Perf::getSimpleCounter(simpleCounters[PROFILE_RING_OVERFLOW], number).increment();
+        ProfileEvent event;
+        event.duration = durationCycles;
+        event.category = category;
+        event.kind = static_cast<uint8_t>(kind);
+
+        if (!scheduler->processorState[schedulerProcessorNumber].profiler->enqueue(event))
+        {
+            Perf::getSimpleCounter(simpleCounters[PROFILE_RING_OVERFLOW], schedulerProcessorNumber).increment();
+        }
     }
 }
 
@@ -707,6 +732,23 @@ __attribute__((noinline)) bool FiberScheduler::ProcessorState::submitIoSlow(uint
 {
     std::lock_guard lock(submissionLock);
 
+    return submitIoLocked(startCycles);
+}
+
+// Submit another processor's pending SQEs. A held submissionLock is mostly a submit in progress, so skip it
+// rather than spin through its syscall.
+void FiberScheduler::ProcessorState::trySubmitIo() noexcept
+{
+    if (sqReady() && submissionLock.try_lock())
+    {
+        std::lock_guard lock(submissionLock, std::adopt_lock);
+
+        submitIoLocked(Tsc::getCycles());
+    }
+}
+
+bool FiberScheduler::ProcessorState::submitIoLocked(uint64_t startCycles) noexcept
+{
     uint32_t count = sqReady();
     if (count == 0)
     {
@@ -818,16 +860,17 @@ cpu_set_t FiberScheduler::defaultCpuMask() noexcept
     return cpuSet;
 }
 
-void FiberScheduler::initialize(const Options * userOptions) noexcept
+int FiberScheduler::initialize(const Options * userOptions) noexcept
 {
     SILK_ASSERT(!scheduler);
 
-    REGISTER_SIMPLE_COUNTERS(&simpleCounters, FIBER_SIMPLE_COUNTERS);
-
-    if (userOptions)
+    // The counters stay registered after a failed initialize, so a retry uses them again.
+    if (!simpleCounters.count)
     {
-        options = *userOptions;
+        REGISTER_SIMPLE_COUNTERS(&simpleCounters, FIBER_SIMPLE_COUNTERS);
     }
+
+    options = userOptions ? *userOptions : Options();
 
     SILK_ASSERT(options.fiberStackSize >= getPageSize() && (options.fiberStackSize % getPageSize()) == 0);
     SILK_ASSERT(options.readyQueueCapacity >= 2 && (options.readyQueueCapacity & (options.readyQueueCapacity - 1)) == 0);
@@ -840,10 +883,16 @@ void FiberScheduler::initialize(const Options * userOptions) noexcept
     options.backlogAgeCycles = Tsc::nanosecondsToCycles(options.maxWaitNs);
     options.spinThresholdCycles = Tsc::nanosecondsToCycles(options.spinThresholdNs);
 
-    scheduler = new SchedulerState();
+    scheduler = new (std::nothrow) SchedulerState();
+    if (!scheduler)
+    {
+        return ENOMEM;
+    }
+
     scheduler->cpuController.initialize(options.backlogAgeCycles);
 
-    scheduler->waiterTable = std::make_unique<WaitStack[]>(options.waiterTableSize);
+    scheduler->waiterTable = makeArray<WaitStack>(options.waiterTableSize);
+    SILK_ASSERT(scheduler->waiterTable, "could not allocate the waiter table");
     scheduler->waiterTableMask = options.waiterTableSize - 1;
 
     scheduler->processorCount = getProcessorCount();
@@ -852,7 +901,8 @@ void FiberScheduler::initialize(const Options * userOptions) noexcept
         "configured CPU count %d exceeds the supported maximum %d",
         scheduler->processorCount,
         kInvalidProcessorNumber);
-    scheduler->processorState = std::make_unique<ProcessorState[]>(scheduler->processorCount);
+    scheduler->processorState = makeArray<ProcessorState>(scheduler->processorCount);
+    SILK_ASSERT(scheduler->processorState, "could not allocate the processor states");
 
     cpu_set_t processCpuSet;
     CPU_ZERO(&processCpuSet);
@@ -864,7 +914,8 @@ void FiberScheduler::initialize(const Options * userOptions) noexcept
     }
 
     CPU_ZERO(&scheduler->activeMask);
-    scheduler->homeProcessor = std::make_unique<ProcessorState *[]>(scheduler->processorCount);
+    scheduler->homeProcessor = makeArray<ProcessorState *>(scheduler->processorCount);
+    SILK_ASSERT(scheduler->homeProcessor, "could not allocate the home processor table");
 
     uint16_t activeCount = 0;
     for (uint16_t cpu = 0; cpu < scheduler->processorCount; ++cpu)
@@ -900,7 +951,8 @@ void FiberScheduler::initialize(const Options * userOptions) noexcept
     }
 
     scheduler->schedulerThreadCount = activeCount;
-    scheduler->schedulerThreads = std::make_unique<std::thread[]>(scheduler->schedulerThreadCount);
+    scheduler->schedulerThreads = makeArray<pthread_t>(scheduler->schedulerThreadCount);
+    SILK_ASSERT(scheduler->schedulerThreads, "could not allocate the scheduler threads");
 
     buildStealCandidates();
 
@@ -941,34 +993,75 @@ void FiberScheduler::initialize(const Options * userOptions) noexcept
     {
         if (CPU_ISSET(cpu, &scheduler->activeMask))
         {
-            scheduler->schedulerThreads[threadIndex++] = std::thread(runScheduler, &scheduler->processorState[cpu]);
+            r = ::pthread_create(
+                &scheduler->schedulerThreads[threadIndex++], nullptr, schedulerThreadMain, &scheduler->processorState[cpu]);
+            SILK_ASSERT(!r, "could not start a scheduler thread: r=%d", r);
         }
     }
 
+    // Wait for every processor, also after a failure: destroy reads the processor state
+    // that a scheduler thread writes while it initializes.
     for (uint16_t cpu = 0; cpu < scheduler->processorCount; ++cpu)
     {
         if (CPU_ISSET(cpu, &scheduler->activeMask))
         {
             ProcessorState * processor = &scheduler->processorState[cpu];
-            while (!processor->initialized.load(std::memory_order_acquire))
+            int processorResult = processor->initializeResult.load(std::memory_order_acquire);
+            while (processorResult == ProcessorState::kInitializePending)
             {
                 cpuPause();
+                processorResult = processor->initializeResult.load(std::memory_order_acquire);
+            }
+
+            if (!r)
+            {
+                r = processorResult;
             }
         }
     }
 
+    if (r)
+    {
+        destroy();
+        return r;
+    }
+
     scheduler->workerThreadCount = scheduler->schedulerThreadCount;
-    scheduler->workerThreads = std::make_unique<std::thread[]>(scheduler->workerThreadCount);
+    scheduler->workerThreads = makeArray<pthread_t>(scheduler->workerThreadCount);
+    SILK_ASSERT(scheduler->workerThreads, "could not allocate the worker threads");
 
     for (uint16_t i = 0; i < scheduler->workerThreadCount; ++i)
     {
-        scheduler->workerThreads[i] = std::thread(runThreadWorker, i);
+        // The worker number rides in the thread argument; the tracer binds the worker's reserved ring by it.
+        void * workerIndex = reinterpret_cast<void *>(uintptr_t(i));
+        r = ::pthread_create(&scheduler->workerThreads[i], nullptr, workerThreadMain, workerIndex);
+        if (r)
+        {
+            scheduler->workerThreadCount = i;
+            destroy();
+            return r;
+        }
     }
+
+    return 0;
+}
+
+void * FiberScheduler::schedulerThreadMain(void * processor) noexcept
+{
+    runScheduler(static_cast<ProcessorState *>(processor));
+    return nullptr;
+}
+
+void * FiberScheduler::workerThreadMain(void * workerIndex) noexcept
+{
+    runThreadWorker(uint16_t(reinterpret_cast<uintptr_t>(workerIndex)));
+    return nullptr;
 }
 
 void FiberScheduler::buildStealCandidates() noexcept
 {
-    auto topologies = std::make_unique<CpuTopology[]>(scheduler->processorCount);
+    std::unique_ptr<CpuTopology[]> topologies = makeArray<CpuTopology>(scheduler->processorCount);
+    SILK_ASSERT(topologies, "could not allocate the CPU topologies");
     readCpuTopologies(topologies.get(), scheduler->processorCount);
 
     uint16_t candidateCount = scheduler->processorCount - 1;
@@ -981,7 +1074,8 @@ void FiberScheduler::buildStealCandidates() noexcept
         }
 
         // Build an array of CPUs with the estimated stealing cost.
-        processor->stealCandidates = std::make_unique<StealCandidate[]>(candidateCount);
+        processor->stealCandidates = makeArray<StealCandidate>(candidateCount);
+        SILK_ASSERT(processor->stealCandidates, "could not allocate the steal candidates");
 
         uint16_t i = 0;
         for (uint16_t other = 0; other < scheduler->processorCount; ++other)
@@ -1048,7 +1142,8 @@ void FiberScheduler::buildStealCandidates() noexcept
     // Build the prefix order - whole cores first, HT siblings after - so growth always
     // engages a whole idle core before any sibling of a running CPU. The scheduler boots
     // at full width and the idle decay shrinks the prefix from the right.
-    scheduler->prefixOrder = std::make_unique<uint16_t[]>(scheduler->processorCount);
+    scheduler->prefixOrder = makeArray<uint16_t>(scheduler->processorCount);
+    SILK_ASSERT(scheduler->prefixOrder, "could not allocate the prefix order");
     uint16_t orderIndex = 0;
 
     for (uint16_t cpu = 0; cpu < scheduler->processorCount; ++cpu)
@@ -1095,7 +1190,8 @@ void FiberScheduler::destroy() noexcept
 
     for (uint16_t i = 0; i < scheduler->schedulerThreadCount; ++i)
     {
-        scheduler->schedulerThreads[i].join();
+        int r = ::pthread_join(scheduler->schedulerThreads[i], nullptr);
+        SILK_ASSERT(!r, "could not join a scheduler thread: r=%d", r);
     }
 
     for (uint16_t i = 0; i < scheduler->workerThreadCount; ++i)
@@ -1105,7 +1201,8 @@ void FiberScheduler::destroy() noexcept
 
     for (uint16_t i = 0; i < scheduler->workerThreadCount; ++i)
     {
-        scheduler->workerThreads[i].join();
+        int r = ::pthread_join(scheduler->workerThreads[i], nullptr);
+        SILK_ASSERT(!r, "could not join a worker thread: r=%d", r);
     }
 
     // Processors are destroyed only after every scheduler and worker thread
@@ -1188,11 +1285,7 @@ __attribute__((noinline)) Fiber * FiberScheduler::getCurrentFiber() noexcept
         {
             // getCurrentFiber has no failure return, so ENOMEM cannot propagate.
             fiber = new (std::nothrow) Fiber(true);
-
-            if (!fiber)
-            {
-                SILK_FAIL("could not allocate a proxy fiber");
-            }
+            SILK_ASSERT(fiber, "could not allocate a proxy fiber");
         }
         proxyFiberSlot.fiber = fiber;
     }
@@ -1207,6 +1300,8 @@ FiberScheduler::ProxyFiberSlot::~ProxyFiberSlot() noexcept
         int r = ::sem_getvalue(&fiber->threadSemaphore, &semaphoreValue);
         SILK_ASSERT_DEBUG(!r);
         SILK_ASSERT_DEBUG(!semaphoreValue, "a proxy fiber left its thread with a pending wakeup: value=%d", semaphoreValue);
+
+        destroyFiberSpecific(fiber);
 
         if (scheduler)
         {
@@ -1269,6 +1364,33 @@ void FiberScheduler::freeFiber(Fiber * fiber) noexcept
 
     fiber->deinitialize();
     scheduler->fiberPool.deallocate(fiber);
+}
+
+void FiberScheduler::destroyFiberSpecific(Fiber * fiber) noexcept
+{
+    for (FiberSpecificKey key = 0; key < FIBER_SPECIFIC_KEY_COUNT; ++key)
+    {
+        void * value = std::exchange(fiber->specific[key], nullptr);
+
+        if (value && fiberSpecificDtors[key])
+        {
+            fiberSpecificDtors[key](value);
+        }
+    }
+}
+
+FiberSpecificKey FiberScheduler::createFiberSpecificKey(FiberSpecificDtor * destructor) noexcept
+{
+    FiberSpecificKey key = fiberSpecificKeyCount.fetch_add(1, std::memory_order_relaxed);
+    SILK_ASSERT(key < FIBER_SPECIFIC_KEY_COUNT, "all fiber-specific keys are in use: count=%u", FIBER_SPECIFIC_KEY_COUNT);
+
+    fiberSpecificDtors[key] = destructor;
+    return key;
+}
+
+void FiberScheduler::setFiberSpecific(Fiber * fiber, FiberSpecificKey key, void * value) noexcept
+{
+    fiber->specific[key] = value;
 }
 
 bool FiberScheduler::schedule(Fiber * fiber) noexcept
@@ -1795,7 +1917,7 @@ LatencyReport FiberScheduler::reportLatency(ProfileEventKind kind, uint8_t categ
 
 void FiberScheduler::runScheduler(ProcessorState * processor) noexcept
 {
-    schedulerThread = true;
+    schedulerProcessorNumber = processor->number;
 
     int r = pinThreadToCpu(processor->number);
     SILK_ASSERT(!r, "could not pin the scheduler thread to its cpu: r=%d", r);
@@ -1806,8 +1928,16 @@ void FiberScheduler::runScheduler(ProcessorState * processor) noexcept
     {
         Tracer::attachThread(detail::TraceThreadKind::SCHEDULER, processor->number);
     }
-    processor->initialize(processor->number);
-    processor->initialized.store(true, std::memory_order_release);
+    r = processor->initialize(processor->number);
+    processor->initializeResult.store(r, std::memory_order_release);
+    if (r)
+    {
+        if (Tracer::COMPILED)
+        {
+            Tracer::detachThread();
+        }
+        return;
+    }
 
     uint64_t idleSinceCycles = Tsc::getCycles();
     uint64_t waitNs = 0;
@@ -1886,7 +2016,8 @@ bool FiberScheduler::runServiceLoop(ProcessorState * processor, uint64_t waitNs,
         {
             if (effectiveWaitNs < options.spinThresholdNs)
             {
-                bool spinHit = spinWait([=] { return processor->hasWork() || scheduler->stopping.load(std::memory_order_relaxed); });
+                bool spinHit
+                    = spinWait([=]() noexcept { return processor->hasWork() || scheduler->stopping.load(std::memory_order_relaxed); });
                 processor->window.countWait(spinHit);
                 SILK_TRACE(Scheduler, SpinWait, effectiveWaitNs, spinHit);
             }
@@ -1950,7 +2081,7 @@ bool FiberScheduler::runStealLoop(ProcessorState * processor, uint64_t idleSince
         ProcessorState * victim = &scheduler->processorState[candidate->processorNumber];
 
         // Skip uninitialized processors.
-        if (!victim->initialized.load(std::memory_order_acquire))
+        if (victim->initializeResult.load(std::memory_order_acquire) != 0)
         {
             continue;
         }
@@ -1960,6 +2091,9 @@ bool FiberScheduler::runStealLoop(ProcessorState * processor, uint64_t idleSince
         {
             continue;
         }
+
+        // The victim submits only between fibers, so the SQEs behind a long fiber wait for its end.
+        victim->trySubmitIo();
 
         bool serviced = runServiceLoop(victim, 0, timer);
         didWork |= serviced;
@@ -2120,7 +2254,7 @@ bool FiberScheduler::sweepBacklog(ProcessorState * processor) noexcept
         }
 
         ProcessorState * neighbor = &scheduler->processorState[candidate->processorNumber];
-        if (!neighbor->initialized.load(std::memory_order_acquire))
+        if (neighbor->initializeResult.load(std::memory_order_acquire) != 0)
         {
             continue;
         }
@@ -2464,8 +2598,8 @@ __attribute__((noinline)) bool FiberScheduler::handleCompletionQueueSlow(Process
             {
                 uint64_t nowCycles = Tsc::getCycles();
                 uint64_t submitCycles = processor->lastSubmitCycles.load(std::memory_order_relaxed);
-                processor->profileEvent(ProfileEventKind::IO_WAIT, future->category, nowCycles - future->submitTimestamp);
-                processor->profileEvent(ProfileEventKind::SQ_WAIT, future->category, submitCycles - future->submitTimestamp);
+                profileEvent(ProfileEventKind::IO_WAIT, future->category, nowCycles - future->submitTimestamp);
+                profileEvent(ProfileEventKind::SQ_WAIT, future->category, submitCycles - future->submitTimestamp);
             }
 
             int result = cqe->res;
@@ -2522,7 +2656,7 @@ __attribute__((noinline)) bool FiberScheduler::handleCompletionQueueSlow(Process
     if (didWork && processor->profiler)
     {
         uint64_t durationCycles = entryCycles - processor->lastServiceCycles.load(std::memory_order_relaxed);
-        processor->profileEvent(ProfileEventKind::CQ_WAIT, 0, durationCycles);
+        profileEvent(ProfileEventKind::CQ_WAIT, 0, durationCycles);
     }
 
     return didWork;
@@ -2697,10 +2831,7 @@ void FiberScheduler::runFiber(Fiber * fiber, CpuTimer * timer) noexcept
 
     ProcessorState * processor = &scheduler->processorState[fiber->processorNumber];
 
-    // Only the per-CPU scheduler thread (timer != nullptr) reports profile events:
-    // it is pinned and is the sole producer of this CPU's SPSC ring. Worker threads
-    // (timer == nullptr) migrate within the active set and would break the
-    // single-producer rule.
+    // A worker thread (timer == nullptr) has no profiler ring, so it takes no timestamps.
     uint64_t runStartCycles = 0;
     uint64_t switchCycles = 0;
     if (timer)
@@ -2708,12 +2839,11 @@ void FiberScheduler::runFiber(Fiber * fiber, CpuTimer * timer) noexcept
         if (processor->profiler)
         {
             runStartCycles = Tsc::getCycles();
-            processor->profileEvent(ProfileEventKind::READY_WAIT, fiber->fiberId.category, runStartCycles - fiber->submitTimestamp);
+            profileEvent(ProfileEventKind::READY_WAIT, fiber->fiberId.category, runStartCycles - fiber->submitTimestamp);
 
             if (fiber->suspendTimestamp)
             {
-                processor->profileEvent(
-                    ProfileEventKind::SUSPEND_WAIT, fiber->fiberId.category, fiber->submitTimestamp - fiber->suspendTimestamp);
+                profileEvent(ProfileEventKind::SUSPEND_WAIT, fiber->fiberId.category, fiber->submitTimestamp - fiber->suspendTimestamp);
                 fiber->suspendTimestamp = 0;
             }
         }
@@ -2750,7 +2880,7 @@ void FiberScheduler::runFiber(Fiber * fiber, CpuTimer * timer) noexcept
     {
         if (processor->profiler)
         {
-            processor->profileEvent(ProfileEventKind::FIBER_RUN, fiber->fiberId.category, Tsc::getCycles() - runStartCycles);
+            profileEvent(ProfileEventKind::FIBER_RUN, fiber->fiberId.category, Tsc::getCycles() - runStartCycles);
         }
 
         switchCycles = timer->reset(simpleCounters[SCHEDULER_SYSTEM_TIME], fiber->processorNumber);
@@ -2826,6 +2956,8 @@ void FiberScheduler::runFiber(Fiber * fiber, CpuTimer * timer) noexcept
     {
         fiber->parametersDtor(fiber->parameters);
     }
+
+    destroyFiberSpecific(fiber);
 
     if (fiber->waitingFuture)
     {

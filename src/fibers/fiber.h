@@ -19,10 +19,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
-#include <thread>
 
 #include <fcontext.h>
 #include <liburing.h>
+#include <pthread.h>
 #include <sched.h>
 #include <semaphore.h>
 
@@ -227,6 +227,9 @@ public:
     // Calls fiberMain with its parameter type; set by run. Placed after parameters so it does not shift them.
     FiberMainInvoker * fiberMainInvoker = nullptr;
 
+    // Per-fiber values, one per key.
+    void * specific[FIBER_SPECIFIC_KEY_COUNT] = {};
+
     // This fiber's saved C++ exception-propagation state, swapped with the thread's on each context
     // switch so an exception crossing the switch is not corrupted by another fiber sharing the thread.
     // Placed last so it does not shift the offset-pinned fields above.
@@ -250,6 +253,7 @@ public:
 static_assert(alignof(Fiber) >= 8);
 
 static_assert(offsetof(Fiber, parameters) == FIBER_PARAMETERS_OFFSET);
+static_assert(offsetof(Fiber, specific) == FIBER_SPECIFIC_OFFSET);
 
 using WaitStack = LockFreeStack<Fiber, &Fiber::stackEntry>;
 using SuspendedList = List<Fiber, &Fiber::suspendedEntry>;
@@ -304,11 +308,13 @@ struct FiberScheduler::CpuTimer
  */
 struct FiberScheduler::ProcessorState
 {
-    void initialize(uint16_t cpu) noexcept;
+    /** The value of initializeResult until runScheduler has finished the initialization. */
+    static constexpr int kInitializePending = -1;
+
+    int initialize(uint16_t cpu) noexcept;
     void destroy() noexcept;
 
     FiberId allocateFiberId(uint8_t category) noexcept;
-    void profileEvent(ProfileEventKind kind, uint8_t category, uint64_t durationCycles) noexcept;
 
     void wakeThread() noexcept;
     bool parkThread(uint64_t waitNs, CpuTimer * timer) noexcept;
@@ -327,6 +333,8 @@ struct FiberScheduler::ProcessorState
     bool enqueueIo(IoFuture * future, Setup && setup) noexcept;
     bool submitIo(bool flush) noexcept;
     bool submitIoSlow(uint64_t startCycles) noexcept;
+    bool submitIoLocked(uint64_t startCycles) noexcept;
+    void trySubmitIo() noexcept;
 
     void insertSuspended(Fiber * fiber) noexcept;
     void removeSuspended(Fiber * fiber) noexcept;
@@ -395,10 +403,10 @@ struct FiberScheduler::ProcessorState
     // CPU's cache and never invalidated by a neighboring writer.
     struct alignas(kCacheLineSize)
     {
-        // Set to true by runScheduler after initialization completes. Read-only
-        // afterwards: the steal loop and the backlog sweep check it before touching
-        // the ring, and FiberScheduler spins on it before spawning worker threads.
-        std::atomic<bool> initialized{};
+        // Set by runScheduler after initialization: 0 on success, or the errno of the
+        // failure. Read-only afterwards: the steal loop and the backlog sweep touch the
+        // ring only when it is 0, and FiberScheduler spins on it before spawning worker threads.
+        std::atomic<int> initializeResult{kInitializePending};
 
         // eventfd used as a wakeup doorbell by external threads and destroy; a
         // persistent IORING_OP_POLL_ADD_MULTI SQE delivers a CQE to the ring each
@@ -552,8 +560,8 @@ struct FiberScheduler::SchedulerState
         // True when initialize set up the tracer, so destroy frees it.
         bool tracerInitialized = false;
 
-        std::unique_ptr<std::thread[]> schedulerThreads;
-        std::unique_ptr<std::thread[]> workerThreads;
+        std::unique_ptr<pthread_t[]> schedulerThreads;
+        std::unique_ptr<pthread_t[]> workerThreads;
 
         // The set of active CPUs. Worker threads pin to it so silk never runs
         // fibers on reserved cores.

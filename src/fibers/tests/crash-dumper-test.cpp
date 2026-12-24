@@ -132,7 +132,8 @@ int CrashDumperTest::runChild(const char * mode, pid_t parent) noexcept
 
     installCrashDumper(SIGQUIT, HANG_EXIT_CODE);
     silk::initialize();
-    FiberScheduler::initialize();
+    r = FiberScheduler::initialize();
+    SILK_ASSERT(!r, "could not initialize the fiber scheduler: r=%d", r);
 
     struct ParkFiber
     {

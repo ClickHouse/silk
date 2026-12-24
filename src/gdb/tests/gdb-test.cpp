@@ -135,11 +135,12 @@ int main()
 
     // Every trace group on, so the trace commands have records to read.
     silk::FiberScheduler::Options options{.traceGroups = UINT64_MAX};
-    silk::FiberScheduler::initialize(&options);
+    int r = silk::FiberScheduler::initialize(&options);
+    SILK_ASSERT(!r, "could not initialize the fiber scheduler: r=%d", r);
 
     // Spinner stays RUNNING on a CPU.
     silk::FiberFuture spinner;
-    int r = silk::FiberScheduler::run(SpinnerParams::fiberMain, SpinnerParams{}, &spinner);
+    r = silk::FiberScheduler::run(SpinnerParams::fiberMain, SpinnerParams{}, &spinner);
     SILK_ASSERT(!r);
 
     // Holder acquires the mutex and suspends on g_release.

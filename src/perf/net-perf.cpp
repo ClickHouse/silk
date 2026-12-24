@@ -750,10 +750,11 @@ static int runServer(int argc, char ** argv)
     {
         options.traceSchedulerSlots = traceSlots;
     }
-    silk::FiberScheduler::initialize(&options);
+    int r = silk::FiberScheduler::initialize(&options);
+    SILK_ASSERT(!r, "could not initialize the fiber scheduler: r=%d", r);
     if (!traceGroups.empty())
     {
-        int r = enableTraceGroups(traceGroups.c_str());
+        r = enableTraceGroups(traceGroups.c_str());
         if (r)
         {
             silk::FiberScheduler::destroy();
@@ -783,7 +784,7 @@ static int runServer(int argc, char ** argv)
         printf("}\n");
     }
 
-    int r = 0;
+    r = 0;
     if (!traceOut.empty())
     {
         r = writeTraceDump(traceOut.c_str());
@@ -849,7 +850,8 @@ static void runClient(int argc, char ** argv)
 
     silk::initialize();
     silk::FiberScheduler::Options options{.enableProfiler = cfg.printCounters};
-    silk::FiberScheduler::initialize(&options);
+    int r = silk::FiberScheduler::initialize(&options);
+    SILK_ASSERT(!r, "could not initialize the fiber scheduler: r=%d", r);
 
     SILK_INFO("starting client on %s:%u", cfg.host.c_str(), cfg.port);
 

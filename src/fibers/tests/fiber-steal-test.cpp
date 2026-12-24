@@ -383,7 +383,8 @@ int main(int argc, char ** argv)
         silk::StealTest::topologyReady = true;
     }
 
-    silk::FiberScheduler::initialize(&options);
+    r = silk::FiberScheduler::initialize(&options);
+    SILK_ASSERT(!r, "could not initialize the fiber scheduler: r=%d", r);
 
     r = RUN_ALL_TESTS();
 

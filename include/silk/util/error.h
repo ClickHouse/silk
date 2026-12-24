@@ -15,7 +15,7 @@ namespace silk
  * failure that started the chain. All frame storage (headers + message bytes) lives in a single
  * arena owned by the Error.
  *
- * Errors are normally produced through the SILK_RETURN_ERROR / SILK_CHECK_ERROR / SILK_CHECK_BOOL macros,
+ * Errors are normally produced through the SILK_RETURN_ERROR / SILK_CHECK_ERROR / SILK_CHECK_BOOL / SILK_PUSH_ERROR macros,
  * which push a frame and capture the call-site file and line. Functions take an Error * error
  * out-parameter and the caller declares the Error on its own stack:
  *
@@ -144,6 +144,15 @@ private:
  */
 #define SILK_RETURN_ERROR(code, error, msg, ...) \
     return (error)->push##__VA_OPT__(f)((code), __FILE__, __LINE__, msg __VA_OPT__(, ) __VA_ARGS__)
+
+/**
+ * Push without returning: push a fresh frame on top of *error and evaluate to code. Captures the
+ * call-site file and line. Use where the caller goes on past the push - to complete a future with the
+ * code, or to record an outcome that is no failure of the call itself:
+ *
+ *     return completeFuture(future, SILK_PUSH_ERROR(ENOTSUP, error, "no snapshot read"));
+ */
+#define SILK_PUSH_ERROR(code, error, msg, ...) ((error)->push##__VA_OPT__(f)((code), __FILE__, __LINE__, msg __VA_OPT__(, ) __VA_ARGS__))
 
 /**
  * Failure propagation: if r is non-zero, push a new frame on top of *error and return r.

@@ -23,8 +23,8 @@ namespace silk
 class MemoryPoolBase
 {
 public:
-    using InitFn = void(StackEntry *);
-    using DestroyFn = void(StackEntry *);
+    using InitFn = void(StackEntry *) noexcept;
+    using DestroyFn = void(StackEntry *) noexcept;
 
     /** Create a pool for objects of the given size, alignment, and StackEntry offset within each object. */
     MemoryPoolBase(uint32_t objectSize, uint32_t alignment, uint32_t stackEntryOffset, InitFn * initialize, DestroyFn * destroy) noexcept;
@@ -97,6 +97,7 @@ public:
               std::is_trivially_constructible_v<T> ? nullptr : initializeObject,
               std::is_trivially_destructible_v<T> ? nullptr : destroyObject)
     {
+        static_assert(std::is_nothrow_default_constructible_v<T>, "the pool constructs each T in noexcept code");
     }
 
     /** Allocate an object from the pool, growing it if necessary. */
@@ -117,8 +118,8 @@ private:
     static T * entryToObject(StackEntry * entry) noexcept { return containerOf(entry, nodePtr); }
     static StackEntry * objectToEntry(T * object) noexcept { return &(object->*nodePtr); }
 
-    static void initializeObject(StackEntry * entry) { std::construct_at(entryToObject(entry)); }
-    static void destroyObject(StackEntry * entry) { std::destroy_at(entryToObject(entry)); }
+    static void initializeObject(StackEntry * entry) noexcept { std::construct_at(entryToObject(entry)); }
+    static void destroyObject(StackEntry * entry) noexcept { std::destroy_at(entryToObject(entry)); }
 
     //
     // State.

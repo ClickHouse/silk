@@ -31,6 +31,9 @@ public:
     /** The place findForInsert found for a key it did not find; valid until the tree changes. */
     using InsertPosition = typename boost::intrusive::set<T, Hook, Cmp>::insert_commit_data;
 
+    /** An empty tree. */
+    Tree() noexcept(std::is_nothrow_default_constructible_v<Compare> && std::is_nothrow_copy_constructible_v<Compare>) = default;
+
     /**
      * Insert @p object into the tree.
      * Returns nullptr on success. For unique trees, if an equal key already

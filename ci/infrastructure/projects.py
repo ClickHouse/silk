@@ -1,15 +1,16 @@
-from ci.settings.settings import PROJECT_NAME, PRAKTIKA_BASE_VENV
+from ci.settings.settings import PROJECT_NAME
+from ci.infrastructure import image_builder
 from praktika.infrastructure import Components, ImageBuilder, Storage, VPC
 from praktika.infrastructure.cloud import CloudInfrastructure
 
-
-# until published in pip
 _PRAKTIKA_PACKAGE_BASE_URL = (
     "https://praktika-artifacts-eu-north-1.s3.amazonaws.com/packages"
 )
-_PRAKTIKA_WHL = f"{_PRAKTIKA_PACKAGE_BASE_URL}/praktika-0.1.15-py3-none-any.whl"
+_PRAKTIKA_VERSION = "0.1.35.dev0+g4ee7ef4ca32a"
+_VERSION_URL = _PRAKTIKA_VERSION.replace("+", "%2B")
+_PRAKTIKA_WHL = f"{_PRAKTIKA_PACKAGE_BASE_URL}/praktika-{_VERSION_URL}-py3-none-any.whl"
 _PRAKTIKA_CONTROLLER_WHL = (
-    f"{_PRAKTIKA_PACKAGE_BASE_URL}/praktika_controller-0.1.9-py3-none-any.whl"
+    f"{_PRAKTIKA_PACKAGE_BASE_URL}/praktika_controller-{_VERSION_URL}-py3-none-any.whl"
 )
 
 
@@ -70,7 +71,7 @@ def _silk_ci_dependencies_component():
 
 
 def _silk_ci_image_test_component():
-    return Components.create_image_test_component(
+    return image_builder.create_image_test_component(
         name="silk-ci-image-test",
         description="Validate Silk CI toolchains and build dependencies",
         commands=[
@@ -106,12 +107,14 @@ def _praktika_controller_image_test_component():
     controller = "praktika-controller"
     start_script = f"/usr/local/bin/${{controller}}-start"
     service_unit = f"/etc/systemd/system/${{controller}}.service"
-    return Components.create_image_test_component(
+    return image_builder.create_image_test_component(
         name="silk-praktika-controller-image-test",
         description="Validate Praktika controller runtime and boot wiring",
         commands=[
             f'controller={controller}; command -v "$controller"',
-            (f"controller={controller}; " 'python3.12 -m pip show "$controller"'),
+            # `python3` (not a pinned minor) so this passes on both the frozen
+            # Ubuntu AMI and Ubuntu 26.04 (system python3 == 3.14).
+            (f"controller={controller}; " 'python3 -m pip show "$controller"'),
             f"controller={controller}; test -x {start_script}",
             f"controller={controller}; bash -n {start_script}",
             f"controller={controller}; test -f {service_unit}",
@@ -157,43 +160,38 @@ def _praktika_launch_user_data():
     )
 
 
-def _image_builders():
-    image_recipe_version = "1.0.17"
-    prebuilt_venvs = [
+# Bump on any change to the image content (OS packages, the baked venv, the
+# controller contract, or the Silk components) so AWS re-bakes a fresh AMI.
+image_recipe_version = "1.1.2"
+
+_RUNTIME_BASE_VENV = "praktika-runtime"
+
+
+def _runtime_prebuilt_venvs():
+    return [
         ImageBuilder.PrebuiltVenv(
-            name=PRAKTIKA_BASE_VENV,
-            packages=[
-                "boto3",
-                "PyJWT",
-                "cryptography",
-                "requests",
-                "pytest>=7.0.0",
-                "pytest-reportlog>=0.4.0",
-                _PRAKTIKA_WHL,
-            ],
-            description=(
-                "Shared Python base venv with pytest, Praktika runtime deps, "
-                "and Praktika"
-            ),
+            name=_RUNTIME_BASE_VENV,
+            packages=[f"praktika[infrastructure] @ {_PRAKTIKA_WHL}"],
+            description="Silk CI runtime venv: Praktika (+infrastructure extra)",
         ),
     ]
+
+
+def _builder(name, instance_types):
+    return image_builder.build_ubuntu_image(
+        name=name,
+        version=image_recipe_version,
+        instance_types=instance_types,
+        controller_package=_PRAKTIKA_CONTROLLER_WHL,
+        prebuilt_venvs=_runtime_prebuilt_venvs(),
+        components=_silk_ci_image_components(),
+    )
+
+
+def _image_builders():
     return [
-        Components.create_ubuntu_image_builder_config(
-            name="ci-arm64-image",
-            version=image_recipe_version,
-            controller_package=_PRAKTIKA_CONTROLLER_WHL,
-            prebuilt_venvs=prebuilt_venvs,
-            instance_types=["t4g.2xlarge"],
-            components=_silk_ci_image_components(),
-        ),
-        Components.create_ubuntu_image_builder_config(
-            name="ci-x86_64-image",
-            version=image_recipe_version,
-            controller_package=_PRAKTIKA_CONTROLLER_WHL,
-            prebuilt_venvs=prebuilt_venvs,
-            instance_types=["t3.2xlarge"],
-            components=_silk_ci_image_components(),
-        ),
+        _builder(name="ci-arm64-image", instance_types=["c8g.xlarge"]),
+        _builder(name="ci-x86_64-image", instance_types=["c7a.xlarge"]),
     ]
 
 
@@ -261,12 +259,15 @@ PROJECTS = [
         ),
         runner_pools=[
             Components.RunnerPool(
-                name="arm-small",
-                instance_type="t4g.medium",
+                name="arm_2cpu_4g",
+                instance_type="c7g.large",
                 scaling=Components.RunnerPool.Scaling.Auto,
                 size=0,
                 max_size=50,
                 volume_size_gb=100,
+                # Keep one warm runner so the Config Workflow job, which gates
+                # every pipeline, does not wait on a cold scale-up.
+                capacity_reserve=1,
                 image_builder=_IMAGE_BUILDERS_BY_NAME["ci-arm64-image"],
                 allowed_ssm_parameters=[],
                 user_data=_praktika_launch_user_data(),
@@ -282,8 +283,8 @@ PROJECTS = [
                 ext={"system_logs": True},
             ),
             Components.RunnerPool(
-                name="amd-small",
-                instance_type="t3.medium",
+                name="amd_2cpu_4g",
+                instance_type="c7a.large",
                 scaling=Components.RunnerPool.Scaling.Auto,
                 size=0,
                 max_size=50,
@@ -303,7 +304,7 @@ PROJECTS = [
                 ext={"system_logs": True},
             ),
             Components.RunnerPool(
-                name="arm-medium",
+                name="arm_16cpu_32g",
                 instance_type="c7g.4xlarge",
                 scaling=Components.RunnerPool.Scaling.Auto,
                 size=0,
@@ -324,7 +325,7 @@ PROJECTS = [
                 ext={"system_logs": True},
             ),
             Components.RunnerPool(
-                name="amd-medium",
+                name="amd_16cpu_32g",
                 instance_type="c7a.4xlarge",
                 scaling=Components.RunnerPool.Scaling.Auto,
                 size=0,
@@ -344,12 +345,12 @@ PROJECTS = [
                 # docs/logging.md.
                 ext={"system_logs": True},
             ),
-            # Dedicated pool for the AI Code Review job. Identical to arm-small,
+            # Dedicated pool for the AI Code Review job. Identical to arm_2cpu_4g,
             # plus a scoped bedrock:InvokeModel grant via ext["iam_statements"]
             # so only this pool's role can call the Bedrock model API.
             Components.RunnerPool(
-                name="arm-small-bedrock",
-                instance_type="t4g.medium",
+                name="arm_2cpu_4g_bedrock",
+                instance_type="c7g.large",
                 scaling=Components.RunnerPool.Scaling.Auto,
                 size=0,
                 max_size=50,

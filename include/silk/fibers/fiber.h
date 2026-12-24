@@ -50,6 +50,22 @@ using FiberParametersDtor = void(void * parameters) noexcept;
 using FiberSwitchCallback = void(Fiber * fiber) noexcept;
 
 /**
+ * Key of a per-fiber value. Every fiber holds one void pointer per key, null until set.
+ */
+using FiberSpecificKey = uint32_t;
+
+/**
+ * Destructor of a per-fiber value. Called with the non-null value that a fiber holds when it finishes.
+ */
+using FiberSpecificDtor = void(void * value) noexcept;
+
+/**
+ * Number of keys of per-fiber values.
+ */
+static constexpr uint32_t FIBER_SPECIFIC_KEY_COUNT = 8;
+static constexpr uint64_t FIBER_SPECIFIC_OFFSET = 304;
+
+/**
  * Memory mapping callback.  Called when silk maps or unmaps memory outside the C++ heap.
  */
 using MemoryMapCallback = void(void * ptr, size_t size) noexcept;
@@ -82,7 +98,7 @@ enum class ProfileEventKind : uint8_t
     SUSPEND_WAIT = 2, // suspended -> enqueueReady: blocked-on-condition latency
     IO_WAIT = 3, // enqueueIo -> handleCompletion: full IO latency
     SQ_WAIT = 4, // enqueueIo -> io_uring_submit: SQE pending in silk's SQ ring before flush to kernel
-    SUBMIT_IO = 5, // io_uring_submit syscall cost
+    SUBMIT_IO = 5, // io_uring_submit syscall cost, scheduler threads only
     CQ_WAIT = 6, // wall-clock gap between consecutive non-empty CQ drains on a ring
     MAX
 };
@@ -222,8 +238,11 @@ public:
      * Initialize the scheduler and start per-CPU scheduler threads.
      * Must be called once before any other FiberScheduler method.
      * @param options  Optional configuration; defaults are used when null.
+     * @return         0 on success, or the errno of a per-CPU file descriptor or io_uring ring that could not be
+     *                 created (EMFILE at RLIMIT_NOFILE, ENOMEM when the ring memory exceeds RLIMIT_MEMLOCK). On failure
+     *                 the scheduler is not initialized, and initialize can be called again.
      */
-    static void initialize(const Options * options = nullptr) noexcept;
+    [[nodiscard]] static int initialize(const Options * options = nullptr) noexcept;
 
     /**
      * Return the active configuration. Set by initialize; immutable thereafter.
@@ -318,6 +337,33 @@ public:
      * Return a pointer to fiber parameters block.
      */
     static void * getFiberParameters(Fiber * fiber) noexcept { return reinterpret_cast<uint8_t *>(fiber) + FIBER_PARAMETERS_OFFSET; }
+
+    /**
+     * Create a key of a per-fiber value. The key is valid for the process lifetime. Aborts if all
+     * FIBER_SPECIFIC_KEY_COUNT keys are in use.
+     *
+     * @param destructor  Called with the non-null value that a fiber holds when it finishes, after the
+     *                    last fiberSuspend of the fiber and before its result is delivered. For the fiber
+     *                    of a non-fiber thread, called when the thread exits. Must not call
+     *                    setFiberSpecific. May be null.
+     * @return            The key.
+     */
+    static FiberSpecificKey createFiberSpecificKey(FiberSpecificDtor * destructor) noexcept;
+
+    /**
+     * Return the value that fiber holds for key, null until setFiberSpecific sets one.
+     * Call only from fiber itself or from its fiber switch callbacks.
+     */
+    static void * getFiberSpecific(Fiber * fiber, FiberSpecificKey key) noexcept
+    {
+        return reinterpret_cast<void **>(reinterpret_cast<uint8_t *>(fiber) + FIBER_SPECIFIC_OFFSET)[key];
+    }
+
+    /**
+     * Set the value that fiber holds for key. The destructor of key does not run for the value it replaces.
+     * Call only from fiber itself or from its fiber switch callbacks.
+     */
+    static void setFiberSpecific(Fiber * fiber, FiberSpecificKey key, void * value) noexcept;
 
     /**
      * Resume a suspended fiber.
@@ -781,6 +827,7 @@ private:
         uint8_t category,
         FiberFuture * future) noexcept;
     static void freeFiber(Fiber * fiber) noexcept;
+    static void destroyFiberSpecific(Fiber * fiber) noexcept;
     static ProcessorState * enqueueReady(ProcessorState * processor, Fiber * fiber) noexcept;
     static void yieldSuspendCallback(Fiber * fiber, void * context) noexcept;
     static void enterThreadModeSuspendCallback(Fiber * fiber, void * context) noexcept;
@@ -790,6 +837,7 @@ private:
     static void cancelIo(IoFuture * future) noexcept;
     static void cancelSleep(SleepFuture * future) noexcept;
     static void runScheduler(ProcessorState * processor) noexcept;
+    static void * schedulerThreadMain(void * processor) noexcept;
     static bool runServiceLoop(ProcessorState * processor, uint64_t waitNs, CpuTimer * timer) noexcept;
     static bool runStealLoop(ProcessorState * processor, uint64_t idleSinceCycles, CpuTimer * timer) noexcept;
     static bool parkProcessor(ProcessorState * processor, uint64_t waitNs, bool deadlineBounded, CpuTimer * timer) noexcept;
@@ -809,7 +857,10 @@ private:
     static bool handleExpiredWaiters(ProcessorState * processor) noexcept;
     static void handleExpiredWaitersSlow(ProcessorState * processor, SleepFuture * sleepFuture, uint64_t nowCycles) noexcept;
     static void runFiber(Fiber * fiber, CpuTimer * timer) noexcept;
+    /** Record a profile event into the profiler of the calling scheduler thread; any other thread drops it. */
+    static void profileEvent(ProfileEventKind kind, uint8_t category, uint64_t durationCycles) noexcept;
     static void runThreadWorker(uint16_t workerNumber) noexcept;
+    static void * workerThreadMain(void * workerIndex) noexcept;
 
     //
     // State.
@@ -817,6 +868,8 @@ private:
 
     static Options options;
     static SchedulerState * scheduler;
+    static std::atomic<uint32_t> fiberSpecificKeyCount;
+    static FiberSpecificDtor * fiberSpecificDtors[FIBER_SPECIFIC_KEY_COUNT];
 };
 
 } // namespace silk

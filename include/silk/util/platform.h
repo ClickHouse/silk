@@ -34,6 +34,9 @@ extern "C" ptrdiff_t rseq_offset;
 /** Suppress unused-variable warnings. */
 #define SILK_UNUSED(x) (void)(x)
 
+/** Load scalar value into a register, so that a read whose result is unused stays in the code. */
+#define SILK_DO_NOT_OPTIMIZE(value) asm volatile("" : : "r"(value) : "memory")
+
 /** Token-paste two preprocessor arguments after expansion. */
 #define SILK_CONCAT_IMPL(a, b) a##b
 #define SILK_CONCAT(a, b) SILK_CONCAT_IMPL(a, b)

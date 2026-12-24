@@ -112,10 +112,11 @@ int main(int argc, char ** argv)
     config.verifyConsumed();
 
     silk::FiberScheduler::Options options{.enableProfiler = countersRequested, .disableCpuAdjust = cpuAdjustDisabled};
-    silk::FiberScheduler::initialize(&options);
+    int r = silk::FiberScheduler::initialize(&options);
+    SILK_ASSERT(!r, "could not initialize the fiber scheduler: r=%d", r);
     if (!traceGroups.empty())
     {
-        int r = enableTraceGroups(traceGroups.c_str());
+        r = enableTraceGroups(traceGroups.c_str());
         if (r)
         {
             silk::FiberScheduler::destroy();
@@ -153,7 +154,7 @@ int main(int argc, char ** argv)
 
     printf("}\n");
 
-    int r = 0;
+    r = 0;
     if (!traceOut.empty())
     {
         r = writeTraceDump(traceOut.c_str());

@@ -17,6 +17,10 @@ set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+# Silk uses no C++20 modules. Without this, newer CMake on the build image synthesizes an "import std"
+# module target and scans the toolchain's std.cc, which fails under the msan build's -nostdinc++.
+set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
+
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 # Symlink compile_commands.json to the source root so clangd picks it up

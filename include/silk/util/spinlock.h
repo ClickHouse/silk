@@ -4,6 +4,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <type_traits>
 
 namespace silk
 {
@@ -17,6 +18,7 @@ static constexpr uint32_t SPIN_COUNT = 64;
  * Returns true if pred returned true, false if the spin limit was exhausted.
  */
 template <typename Predicate>
+requires std::is_nothrow_invocable_r_v<bool, Predicate &>
 static inline bool spinWait(Predicate && pred, uint32_t spinCount = SPIN_COUNT) noexcept
 {
     for (uint32_t i = 0; i < spinCount; ++i)
@@ -60,7 +62,7 @@ private:
     {
         while (!try_lock())
         {
-            if (!spinWait([this] { return !flag.load(std::memory_order_relaxed); }))
+            if (!spinWait([this]() noexcept { return !flag.load(std::memory_order_relaxed); }))
             {
                 schedYield();
             }

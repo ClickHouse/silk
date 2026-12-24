@@ -187,6 +187,12 @@ Intrusive doubly linked list wrapping `boost::intrusive::list`. Objects embed a 
 
 ---
 
+## Memory (`memory.h`)
+
+`makeUnique<T>(args...)` builds a `std::unique_ptr<T>` with `new (std::nothrow)` and returns null on `ENOMEM`; the caller checks the pointer. It requires `std::is_nothrow_constructible_v<T, Args...>`, so a type whose constructor can throw does not compile. `makeArray<T>(count)` value-initializes the elements, as `std::make_unique<T[]>` does. `makeArrayForOverwrite<T>(count)` default-initializes them, as `std::make_unique_for_overwrite` does, for a buffer the caller writes before it reads. Both require `std::is_nothrow_default_constructible_v<T>`. `List` and `Tree` declare `noexcept` default constructors, so the types that embed them pass these checks.
+
+---
+
 ## MemoryPool (`memory-pool.h`)
 
 Lock-free per-CPU memory pool. Objects are allocated in 4-page chunks; freed objects go onto a per-CPU free list and are reused before a new chunk is allocated.
