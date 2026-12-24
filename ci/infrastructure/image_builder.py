@@ -562,9 +562,7 @@ WantedBy=timers.target
         # Boot watchdog: baked AND enabled here, not via user_data. user_data is
         # fetched from IMDS, so on a network-dead box (the exact case this reaps)
         # it never runs — the watchdog must already be armed in the image.
-        _write_file_from_base64(
-            "/usr/local/bin/praktika-boot-watchdog", boot_watchdog
-        ),
+        _write_file_from_base64("/usr/local/bin/praktika-boot-watchdog", boot_watchdog),
         "chmod 0755 /usr/local/bin/praktika-boot-watchdog",
         _write_file_from_base64(
             "/etc/systemd/system/praktika-boot-watchdog.service",
