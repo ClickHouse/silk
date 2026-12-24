@@ -72,13 +72,13 @@ SILK_TRACE_ENUM(RequestKind, READ, WRITE)
 SILK_TRACE_DECLARE_PROVIDER(App, 0x1000, APP_TRACE_GROUPS, APP_TRACE_EVENTS)
 ```
 
-An enum gets its names in the dump in one of two ways. `SILK_TRACE_ENUM(RequestKind, READ, WRITE)` declares a new enum, as in the example above; its enumerators take no explicit values. An enum the application already has, such as `app::LockMode`, gets a specialization of `silk::TraceEnum` with its names, indexed by value from zero:
+An enum gets its names in the dump in one of two ways. `SILK_TRACE_ENUM(RequestKind, READ, WRITE)` declares a new enum, as in the example above; its enumerators take no explicit values. An enum the application already has, such as `app::Priority`, gets a specialization of `silk::TraceEnum` with its names, indexed by value from zero:
 
 ```cpp
 template <>
-struct silk::TraceEnum<app::LockMode>
+struct silk::TraceEnum<app::Priority>
 {
-    static constexpr const char * NAMES[] = {"Shared", "Exclusive"};
+    static constexpr const char * NAMES[] = {"LOW", "HIGH"};
 };
 ```
 

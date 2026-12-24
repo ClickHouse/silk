@@ -439,9 +439,9 @@ private:
  * namespace silk with a static constexpr NAMES array (or a std::span over an existing table):
  *
  *   template <>
- *   struct silk::TraceEnum<app::LockMode>
+ *   struct silk::TraceEnum<app::Priority>
  *   {
- *       static constexpr const char * NAMES[] = {"Shared", "Exclusive"};
+ *       static constexpr const char * NAMES[] = {"LOW", "HIGH"};
  *   };
  *
  * SILK_TRACE_ENUM declares a new enum and provides its names. The names must live as long as the process.
