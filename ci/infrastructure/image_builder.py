@@ -484,6 +484,54 @@ StandardError=append:/var/log/praktika-controller.log
 [Install]
 WantedBy=multi-user.target
 """
+    # Boot watchdog: reap a box that never got a usable network at launch. The
+    # primary ENA NIC can intermittently fail to come up at boot (observed on
+    # Graviton / newer kernels): cloud-init reports "must have at least one
+    # eligible NIC", the instance has no network for its entire life, and IMDS,
+    # IAM credentials, SQS, and the CloudWatch/SSM agents are all unreachable. The
+    # controller launcher then dies on its first IMDS curl and systemd just
+    # respawns an instant failure forever, while EC2 status checks still pass — so
+    # the ASG keeps the box InService and it silently starves its pool (every job
+    # dispatched to it times out at the orchestrator liveness timeout). Such a box
+    # cannot call the AWS API to remove itself (no network), so the only lever is
+    # to power off and let the ASG's EC2 health check replace it. A healthy runner
+    # reaches IMDS within seconds, so this is a no-op on every working box. The
+    # trigger (NIC bring-up failure) is intermittent; if replacement churn is ever
+    # high, that points at a base-image/kernel regression to fix at the source.
+    boot_watchdog = """#!/usr/bin/env bash
+set -uo pipefail
+for i in 1 2 3; do
+  if curl -fsS -m 3 -X PUT "http://169.254.169.254/latest/api/token" \\
+       -H "X-aws-ec2-metadata-token-ttl-seconds: 60" >/dev/null 2>&1; then
+    exit 0
+  fi
+  sleep 5
+done
+echo "praktika-boot-watchdog: IMDS unreachable after grace period; powering off for ASG replacement" > /dev/kmsg 2>/dev/null || true
+systemctl poweroff --no-block
+"""
+    boot_watchdog_service_unit = """[Unit]
+Description=Praktika boot watchdog (reap a network-dead box)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/praktika-boot-watchdog
+"""
+    # OnBootSec is the grace period a box gets to acquire a network before it is
+    # treated as unrecoverable. 5min is generous for IMDS (available within
+    # seconds on a healthy box) yet well under the orchestrator liveness timeout,
+    # so a reaped box's replacement picks up the pending job in time.
+    boot_watchdog_timer_unit = """[Unit]
+Description=Praktika boot watchdog timer
+
+[Timer]
+OnBootSec=5min
+AccuracySec=30s
+Unit=praktika-boot-watchdog.service
+
+[Install]
+WantedBy=timers.target
+"""
     commands = [
         "mkdir -p /etc/praktika",
         "touch /var/log/praktika-controller.log",
@@ -511,7 +559,23 @@ WantedBy=multi-user.target
             "/etc/systemd/system/praktika-system-logs.service",
             system_logs_unit,
         ),
+        # Boot watchdog: baked AND enabled here, not via user_data. user_data is
+        # fetched from IMDS, so on a network-dead box (the exact case this reaps)
+        # it never runs — the watchdog must already be armed in the image.
+        _write_file_from_base64(
+            "/usr/local/bin/praktika-boot-watchdog", boot_watchdog
+        ),
+        "chmod 0755 /usr/local/bin/praktika-boot-watchdog",
+        _write_file_from_base64(
+            "/etc/systemd/system/praktika-boot-watchdog.service",
+            boot_watchdog_service_unit,
+        ),
+        _write_file_from_base64(
+            "/etc/systemd/system/praktika-boot-watchdog.timer",
+            boot_watchdog_timer_unit,
+        ),
         "systemctl daemon-reload || true",
+        "systemctl enable praktika-boot-watchdog.timer || true",
     ]
     return {
         "name": name,
