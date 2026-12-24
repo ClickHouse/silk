@@ -1654,15 +1654,16 @@ void FiberScheduler::enqueueIo(IoFuture * future, Setup && setup) noexcept
         yield();
     }
 
-    // runFiber submits the ring of the fiber's processor once the fiber suspends; a proxy fiber has no runFiber,
-    // so its processor's scheduler thread submits, and a fiber a worker thread runs can fill the ring of another
-    // CPU, so it submits here.
+    // runFiber submits the ring of the fiber's processor once the fiber suspends. A proxy fiber has no runFiber, and a
+    // fiber a worker thread runs can fill the ring of another CPU, so either submits here. A thread that must not submit
+    // leaves it to the scheduler thread. A completion callback runs as a proxy fiber on a scheduler thread and has to submit
+    // itself: that thread cannot serve a request before the callback returns, and a full ring would never drain.
     Fiber * fiber = getCurrentFiber();
-    if (fiber->isProxyFiber)
+    if (fiber->isProxyFiber && !submitterThread)
     {
         processor->requestSubmit();
     }
-    else if (processor->number != fiber->processorNumber)
+    else if (fiber->isProxyFiber || processor->number != fiber->processorNumber)
     {
         processor->submitIo(true);
     }
@@ -1780,13 +1781,13 @@ void FiberScheduler::cancelIo(IoFuture * future) noexcept
         yield();
     }
 
-    // If we enqueued to a ring runFiber does not submit, force-submit, or have its scheduler thread do it.
+    // If we enqueued to a ring runFiber does not submit, force-submit, or have its scheduler thread do it. See enqueueIo.
     Fiber * fiber = getCurrentFiber();
-    if (fiber->isProxyFiber)
+    if (fiber->isProxyFiber && !submitterThread)
     {
         processor->requestSubmit();
     }
-    else if (processorNumber != fiber->processorNumber)
+    else if (fiber->isProxyFiber || processorNumber != fiber->processorNumber)
     {
         processor->submitIo(true);
     }

@@ -5,11 +5,14 @@
 
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <string>
 #include <string_view>
+#include <thread>
+#include <vector>
 
 #include <fcntl.h>
 #include <poll.h>
@@ -134,6 +137,56 @@ TEST(FiberIo, asyncIoOutlivesItsThread)
     EXPECT_EQ(r, 0);
     EXPECT_EQ(bytesRead, 4u);
     EXPECT_EQ(std::string_view(buf, 4), "late");
+
+    ::close(fds[0]);
+    ::close(fds[1]);
+}
+
+// A completion callback runs on a scheduler thread without a fiber. It has to submit its operations itself: while it runs,
+// that thread serves no request to submit, so the callback would wait forever for space in a full ring. The error shows only
+// with one active CPU (run under taskset), with more of them the steal loop of another one submits the ring.
+TEST(FiberIo, callbackQueuesMoreThanTheRingHolds)
+{
+    static const uint32_t OPERATIONS = FiberScheduler::Options{}.ioUringQueueSize + 32;
+
+    struct State
+    {
+        FiberScheduler::IoFuture trigger;
+        int writableFd = -1;
+        std::vector<FiberScheduler::IoFuture> polls{OPERATIONS};
+        FiberFuture queued;
+
+        static void callback(FiberFuture * future) noexcept
+        {
+            State * state = reinterpret_cast<State *>(future);
+            for (FiberScheduler::IoFuture & poll : state->polls)
+            {
+                FiberScheduler::poll(state->writableFd, POLLOUT, nullptr, &poll);
+            }
+            state->queued.set(0);
+        }
+    };
+
+    int fds[2];
+    int r = ::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, fds);
+    ASSERT_EQ(r, 0);
+
+    State state;
+    state.writableFd = fds[0];
+    FiberScheduler::poll(fds[0], POLLIN, nullptr, &state.trigger);
+    bool subscribed = state.trigger.subscribe(State::callback);
+    ASSERT_TRUE(subscribed);
+
+    ssize_t written = ::write(fds[1], "x", 1);
+    ASSERT_EQ(written, 1);
+
+    r = state.queued.wait();
+    EXPECT_EQ(r, 0);
+    for (FiberScheduler::IoFuture & poll : state.polls)
+    {
+        r = poll.wait();
+        EXPECT_EQ(r, 0);
+    }
 
     ::close(fds[0]);
     ::close(fds[1]);
