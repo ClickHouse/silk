@@ -254,6 +254,7 @@ SCHEMA: list[
                     ("cpu", UINT, 0, 16, 16, ""),
                     ("mode", ENUM, 1, 0, 8, ""),
                     ("0", TEXT, 2, 0, 64, ""),
+                    ("who", ENUM, 1, 8, 8, "NONE,O'Brien"),
                 ],
             ),
         ],
@@ -351,7 +352,7 @@ def write_dump(
 
 A, B, C, D, E, H = (make_fiber(0, counter) for counter in range(1, 7))
 Q, R, S, U, V, W, N, G, T, P, M = (make_fiber(1, counter) for counter in range(1, 12))
-Y, Z = make_fiber(2, 1), make_fiber(2, 2, category=3)
+Y, Z, N2 = make_fiber(2, 1), make_fiber(2, 2, category=3), make_fiber(2, 3)
 FUTURE, OTHER_FUTURE, SECOND_FUTURE, CALLBACK = 0x7000, 0x7100, 0x7200, 0x1234
 UNKNOWN_EVENT_ID = 0x2222
 SCHEDULER, EXTERNAL = 1, 3
@@ -422,6 +423,8 @@ def build_synthetic_rings() -> (
         encode(1840, 2, "FiberRun", [N, 2]),
         encode(1855, 2, "FiberEnqueue", [G, 1, 1, 0]),
         encode(1860, 2, "FiberSwitchOut", [N, CALLBACK]),
+        encode(1900, 2, "FiberRun", [N2, 2]),
+        encode(1910, 2, "FiberSwitchOut", [N2, CALLBACK]),
         encode(1950, 2, "FiberRun", [R, 2]),
         encode(2000, 2, "IoComplete", [1, R], "App"),
         [struct.pack("<QQQQ", 2001, 2 << 16 | UNKNOWN_EVENT_ID, 0, 0)],
@@ -465,7 +468,7 @@ def build_synthetic_rings() -> (
     ring5 = [
         encode(920, 5, "ThreadAttach", [400, INVALID_PROCESSOR, EXTERNAL], "Trace"),
         encode(1003, 5, "IoComplete", [7, A], "App"),
-        encode(1004, 5, "Collide", [7, 9, 2, encode_text("x")], "App"),
+        encode(1004, 5, "Collide", [7, 9, 2, encode_text("x"), 1], "App"),
     ]
 
     def flatten(records: list[list[bytes]]) -> list[bytes]:
@@ -552,7 +555,7 @@ def check_synthetic_decode(dump: Dump) -> None:
         ),
         "each epoch links its own ThreadAttach record by eid",
     )
-    unknown = find(dump, 2, 12)
+    unknown = find(dump, 2, 14)
     check(
         unknown.event.id == UNKNOWN_EVENT_ID
         and unknown.event.name == f"unknown({UNKNOWN_EVENT_ID})"
@@ -601,7 +604,7 @@ def check_synthetic_facts(dump: Dump, facts: Facts) -> None:
     run_z, run_y, run_r, run_n = (
         runs[(1, 23)],
         runs[(1, 25)],
-        runs[(2, 10)],
+        runs[(2, 12)],
         runs[(2, 7)],
     )
     run_q, run_s, run_t, run_p = (
@@ -626,12 +629,16 @@ def check_synthetic_facts(dump: Dump, facts: Facts) -> None:
         "a run across a FIBER-off period is cut",
     )
     check(
-        run_r.quality == "cut" and run_r.last.slot == 12,
+        run_r.quality == "cut" and run_r.last.slot == 14,
         "a run the ring ends inside is cut when records follow the snapshot",
     )
     check(
-        run_q.source == "external" and run_q.quality == "ok",
+        run_s.source == "external" and run_s.quality == "ok",
         "a run on an external ring",
+    )
+    check(
+        run_q.quality == "cut",
+        "a run before its ring's first FiberSwitchOut after the switch turned it on is cut",
     )
 
     waits = {wait.run.record.eid: wait for wait in facts.ready_waits}
@@ -715,7 +722,7 @@ def check_synthetic_facts(dump: Dump, facts: Facts) -> None:
     check(
         ios
         == [
-            (2, 1, "ok", find(dump, 2, 6)),
+            (2, 1, "ambiguous", find(dump, 2, 6)),
             (0, 3, "ok", find(dump, 1, 6)),
             (0, 10, "ambiguous", None),
             (0, 11, "ok", find(dump, 1, 14)),
@@ -725,8 +732,9 @@ def check_synthetic_facts(dump: Dump, facts: Facts) -> None:
     )
     check(facts.io_ops[1].actor is run_a, "an IO names the run that issued it")
     check(
-        facts.io_ops[0].quality == "ok" and facts.complete_from == 1006,
-        "a wrapped ring without IO records leaves an early IO pair ok, and bounds the fiber pairs",
+        facts.io_ops[0].quality == "ambiguous"
+        and facts.complete_from == facts.io_complete_from == 1006,
+        "a wrapped ring without IO records still bounds the IO pairs: its lost prefix may have held one",
     )
     check(
         run_n.quality == "cut" and run_n.end is None,
@@ -962,12 +970,12 @@ def check_synthetic_readers(dump: Dump, facts: Facts, workdir: str) -> None:
         "the index stores the holder and waker quality",
     )
     collide = db.execute(
-        'SELECT eid, cpu, arg_eid, arg_cpu, mode, "0" FROM ev_app_collide'
+        'SELECT eid, cpu, arg_eid, arg_cpu, mode, "0", who FROM ev_app_collide'
     ).fetchall()
     check(
-        collide == [(find(dump, 5, 2).eid, 5, 7, 9, 2, "x")],
+        collide == [(find(dump, 5, 2).eid, 5, 7, 9, 2, "x", "O'Brien")],
         f"arguments named like event columns get the arg_ prefix; an enum without names and a text named by "
-        f"digits are plain columns ({collide})",
+        f"digits are plain columns; an enum label with a quote is escaped ({collide})",
     )
     measured = db.execute(
         "SELECT count(*), sum(suspended_ns < 0), count(suspended_run_id) FROM ready_wait"
@@ -1099,7 +1107,8 @@ def build_attribution_rings() -> (
 ):
     """Rings for the attribution cases: FiberRun off while a run starts on cpu0, a cancel that outlives
     its suspension, a cancel without its wake, equal-TSC pairs with the end on the lower ring, a wrapped
-    ring with a backdated first record, and VOTE grows with a contradictory verdict."""
+    ring without its first records (build_wrapped_ring adds it), and VOTE grows with a contradictory verdict.
+    """
     ring0 = [
         encode(1000, 0, "ThreadAttach", [10, 0, SCHEDULER], "Trace"),
         encode(1100, 0, "FiberRun", [F1, 0]),
@@ -1172,13 +1181,6 @@ def build_attribution_rings() -> (
             [P2, INVALID_PROCESSOR, INVALID_PROCESSOR, PROXY_KIND],
         ),
     ]
-    # Wrapped: the first retained record is stamped 3500, a later one steps back by 400.
-    ring4 = [
-        encode(3500, 4, "IoComplete", [1, F1], "App"),
-        encode(4000, 4, "IoComplete", [FUTURE7, 4, 0]),
-        encode(3600, 4, "IoComplete", [3, F1], "App"),
-        encode(4100, 4, "IoComplete", [4, F1], "App"),
-    ]
 
     def flatten(records: list[list[bytes]]) -> list[bytes]:
         return [slot for record in records for slot in record]
@@ -1188,8 +1190,28 @@ def build_attribution_rings() -> (
         ((0, 64, 0, 11, 1, SCHEDULER, 0), flatten(ring1)),
         ((0, 64, 0, 12, 2, SCHEDULER, 0), flatten(ring2)),
         ((0, 64, 0, 13, INVALID_PROCESSOR, EXTERNAL, 0), flatten(ring3)),
-        ((10, 4, 0, 14, 4, SCHEDULER, 10), flatten(ring4)),
     ]
+
+
+def build_wrapped_ring() -> (
+    tuple[tuple[int, int, int, int, int, int, int], list[bytes]]
+):
+    """A wrapped scheduler ring: the first retained record is stamped 3500, a later one steps back by 400,
+    and two runs come after."""
+    records = [
+        encode(3500, 4, "IoComplete", [1, F1], "App"),
+        encode(4000, 4, "IoComplete", [FUTURE7, 4, 0]),
+        encode(3600, 4, "IoComplete", [3, F1], "App"),
+        encode(4100, 4, "IoComplete", [4, F1], "App"),
+        encode(4200, 4, "FiberRun", [F1, 4]),
+        encode(4210, 4, "FiberSwitchOut", [F1, CALLBACK]),
+        encode(4300, 4, "FiberRun", [F1, 4]),
+        encode(4310, 4, "FiberSwitchOut", [F1, CALLBACK]),
+    ]
+    return (
+        (10, 8, 0, 14, 4, SCHEDULER, 10),
+        [slot for record in records for slot in record],
+    )
 
 
 def check_attribution(workdir: str) -> None:
@@ -1202,6 +1224,16 @@ def check_attribution(workdir: str) -> None:
         f"switch 3450 {RUN_ID} 1",
         "snapshot 5000",
     ]
+    write_dump(path, build_attribution_rings() + [build_wrapped_ring()], lines)
+    wrapped_dump = read_dump(path)
+    wrapped = build_facts(wrapped_dump)
+    io = {(op.enqueue.buffer, op.enqueue.slot): op for op in wrapped.io_ops}
+    check(
+        wrapped.io_complete_from == wrapped.complete_from == 3900
+        and io[(3, 7)].quality == "ambiguous",
+        f"a wrapped ring of application records bounds every kind of pair, widened by its backward step "
+        f"({wrapped.complete_from})",
+    )
     write_dump(path, build_attribution_rings(), lines)
     dump = read_dump(path)
     facts = build_facts(dump)
@@ -1232,12 +1264,6 @@ def check_attribution(workdir: str) -> None:
         io[(3, 2)].complete is not None and io[(3, 2)].quality == "ambiguous",
         "an equal-TSC IO completion on a lower ring pairs as ambiguous",
     )
-    check(
-        facts.io_complete_from == 3900
-        and facts.complete_from == 0
-        and io[(3, 7)].quality == "ambiguous",
-        f"a backdated first record widens the lost-history bound of its ring's kind ({facts.io_complete_from})",
-    )
     states = _get_fiber_states(dump, facts, Selection(dump, TraceParams()))
     ready = [
         (item.start_ns, item.end_ns) for item in states[O1] if item.name == "ready"
@@ -1246,10 +1272,25 @@ def check_attribution(workdir: str) -> None:
         ready == [(4500, 5000)],
         f"a fiber still queued at the end of the dump is ready up to the snapshot ({ready})",
     )
-    check(runs[(0, 4)].source == "local", "the run after the unseen one is local")
     check(
-        waits[(1, 19)].holder is None and waits[(1, 19)].holder_quality == "ambiguous",
-        "an enqueue at the TSC where the target ring's run became known again has an ambiguous holder",
+        runs[(0, 4)].source == "unknown" and runs[(0, 4)].pass_record is None,
+        "the first run after a gap has an unknown source: its FiberSteal may be in the gap",
+    )
+    wrapped_runs = [run for run in wrapped.runs if run.record.buffer == 4]
+    check(
+        [run.source for run in wrapped_runs] == ["unknown", "local"]
+        and wrapped_runs[0].pass_record is None,
+        f"the first run of a wrapped ring has an unknown source and no pass "
+        f"({[run.source for run in wrapped_runs]})",
+    )
+    check(
+        wrapped.coverage.has_gap("run", 3100, 3100, ((4, "run"),))
+        and not wrapped.coverage.has_gap("run", 3100, 3100, ((0, "run"),)),
+        "before an OFF change, a ring is unknown for its largest backward TSC step",
+    )
+    check(
+        waits[(1, 19)].holder is None and waits[(1, 19)].holder_quality == "unknown",
+        "an enqueue before the target ring's first FiberRun after FiberRun turned on has an unknown holder",
     )
     check(
         waits[(2, 11)].quality == "ambiguous",
@@ -1285,7 +1326,7 @@ def check_attribution(workdir: str) -> None:
         and facts.coverage.get_gap_start("run", 3460, 3420) == 3420,
         "a coverage check between a later and an earlier TSC sees the gap between them",
     )
-    lines = compute_stats(dump, facts, Selection(dump, TraceParams()))
+    lines = compute_stats(wrapped_dump, wrapped, Selection(wrapped_dump, TraceParams()))
     check(
         any("IO operations that start before" in line for line in lines),
         "stats reports the lost-history bound of IO",
@@ -1300,13 +1341,17 @@ def check_attribution(workdir: str) -> None:
         verdicts == [(None,)] * 3,
         f"a verdict after its grow, or one two grows claim, is not linked ({verdicts})",
     )
+    wrapped_index = os.path.join(workdir, "wrapped.sqlite")
+    build_index(wrapped_dump, wrapped_index)
+    wrapped_db = sqlite3.connect(wrapped_index)
     check(
-        db.execute(
+        wrapped_db.execute(
             "SELECT value FROM meta WHERE key = 'io_complete_from_ns'"
         ).fetchone()
-        == (str(dump.to_ns(3900) - dump.records[0].ns),),
+        == (str(wrapped_dump.to_ns(3900) - wrapped_dump.records[0].ns),),
         "meta stores the lost-history bound of IO",
     )
+    wrapped_db.close()
     (long_waits,) = db.execute(
         "SELECT sql_text FROM recipe WHERE name = 'long-waits'"
     ).fetchone()

@@ -39,6 +39,19 @@ REQUIREMENTS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     "verdict": (("WIDTH",), ("WindowVerdict",)),
 }
 
+# What one ring's part of a fact needs recorded on that ring, for the coverage around a change: the
+# enqueue and the run of a ready wait, the wake and the cancel of a wake during the suspend callback, the
+# enqueue and the completion of an IO. The other kinds of facts lie in one ring and need all of their
+# REQUIREMENTS there.
+LEG_REQUIREMENTS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
+    "enqueue": (("FIBER",), ("FiberEnqueue",)),
+    "dequeue": (("FIBER",), ("FiberRun",)),
+    "wake_leg": (("FIBER",), ("FiberWakeWhileSuspending",)),
+    "cancel_leg": (("FIBER",), ("FiberSuspendCancel",)),
+    "io_enqueue": (("IO",), ("IoEnqueue",)),
+    "io_complete": (("IO",), ("IoComplete",)),
+}
+
 # The order of the records of one ring-crossing group with equal cycles: the start of a pair before its end,
 # so the pair is found and marked ambiguous whatever the ring numbers.
 TIE_ORDER = {
@@ -49,17 +62,6 @@ TIE_ORDER = {
     "FiberSuspendCancel": 1,
 }
 TIE_ORDER_LAST = 2
-
-# The roles of the records of each kind of pair; a wrapped ring with none of them cannot hide one.
-FIBER_PAIR_ROLES = (
-    "FiberEnqueue",
-    "FiberRun",
-    "FiberSwitchOut",
-    "FiberStop",
-    "FiberWakeWhileSuspending",
-    "FiberSuspendCancel",
-)
-IO_PAIR_ROLES = ("IoEnqueue", "IoComplete")
 
 
 def _merge_intervals(intervals: list[tuple[int, int]]) -> tuple[list[int], list[int]]:
@@ -163,39 +165,156 @@ class Coverage:
                 if name in event_ids:
                     intervals += _get_event_off(dump, event_ids[name])
             self.off[requirement] = _merge_intervals(intervals)
-        self.has_gaps = any(starts for starts, _ in self.off.values())
+        requirement_keys = {
+            requirement: set(groups)
+            | {str(event_ids[name]) for name in events if name in event_ids}
+            for requirement, (groups, events) in (
+                REQUIREMENTS | LEG_REQUIREMENTS
+            ).items()
+        }
+        self.ring_off = _get_ring_off(dump, requirement_keys)
+        self.has_gaps = bool(self.ring_off) or any(
+            starts for starts, _ in self.off.values()
+        )
 
-    def has_gap(self, requirement: str, begin: int, end: int) -> bool:
+    def has_gap(
+        self,
+        requirement: str,
+        begin: int,
+        end: int,
+        legs: tuple[tuple[int, str], ...] = (),
+    ) -> bool:
         """True when requirement is not proven recorded at some point of the cycles between begin and end, in
-        either order: a ring's TSC can step back."""
-        starts, ends = self.off[requirement]
-        if not starts:
-            return False
+        either order (a ring's TSC can step back), for every ring, or when a leg (a ring and the requirement
+        of that ring's part of the fact) is not."""
         if begin > end:
             begin, end = end, begin
-        index = bisect.bisect_right(starts, end) - 1
-        return index >= 0 and ends[index] > begin
+        if _overlaps(self.off[requirement], begin, end):
+            return True
+        return any(
+            _overlaps(self.ring_off[leg], begin, end)
+            for leg in legs
+            if leg in self.ring_off
+        )
 
-    def has_gap_until_end(self, requirement: str, cycles: int) -> bool:
+    def has_gap_until_end(
+        self, requirement: str, cycles: int, legs: tuple[tuple[int, str], ...] = ()
+    ) -> bool:
         """True when requirement is not proven recorded from cycles to the end of the observation: up to the
         configuration horizon, at cycles itself when it is past the horizon, and through any records after
         the horizon, which the history does not cover."""
         if self.observation_end > self.end:
             return True
-        return self.has_gap(requirement, cycles, max(cycles, self.end))
+        return self.has_gap(requirement, cycles, max(cycles, self.end), legs)
 
-    def get_gap_start(self, requirement: str, begin: int, end: int) -> int | None:
+    def get_gap_start(
+        self,
+        requirement: str,
+        begin: int,
+        end: int,
+        legs: tuple[tuple[int, str], ...] = (),
+    ) -> int | None:
         """The first cycles between begin and end, in either order, at which requirement is not proven
-        recorded, or None."""
-        starts, ends = self.off[requirement]
+        recorded for every ring, or a leg on its ring, or None."""
         if begin > end:
             begin, end = end, begin
-        index = bisect.bisect_right(starts, begin) - 1
-        if index >= 0 and ends[index] > begin:
-            return begin
-        if index + 1 < len(starts) and starts[index + 1] <= end:
-            return starts[index + 1]
-        return None
+        candidates = [
+            _get_overlap_start(intervals, begin, end)
+            for intervals in [self.off[requirement]]
+            + [self.ring_off[leg] for leg in legs if leg in self.ring_off]
+        ]
+        found = [start for start in candidates if start is not None]
+        return min(found) if found else None
+
+
+def _overlaps(intervals: tuple[list[int], list[int]], begin: int, end: int) -> bool:
+    """True when one of the [start, end) intervals meets [begin, end]."""
+    starts, ends = intervals
+    if not starts:
+        return False
+    index = bisect.bisect_right(starts, end) - 1
+    return index >= 0 and ends[index] > begin
+
+
+def _get_overlap_start(
+    intervals: tuple[list[int], list[int]], begin: int, end: int
+) -> int | None:
+    """The first cycles of [begin, end] inside one of the [start, end) intervals, or None."""
+    starts, ends = intervals
+    index = bisect.bisect_right(starts, begin) - 1
+    if index >= 0 and ends[index] > begin:
+        return begin
+    if index + 1 < len(starts) and starts[index + 1] <= end:
+        return starts[index + 1]
+    return None
+
+
+def _get_transitions(dump: Dump) -> list[tuple[int, str, bool]]:
+    """The changes of the history as (cycles, key, enabled): key is a Scheduler group name for a group mask
+    change and the event id, as text, for a switch. The first mask line is the mask at initialize, or the
+    baseline of a truncated history, and is no change."""
+    transitions: list[tuple[int, str, bool]] = []
+    names = {
+        bit: name
+        for bit, (provider, name) in dump.groups.items()
+        if provider == "Scheduler"
+    }
+    previous: int | None = None
+    for cycles, mask in dump.mask_history:
+        if previous is not None:
+            for bit, name in names.items():
+                was, now = previous >> bit & 1, mask >> bit & 1
+                if was != now:
+                    transitions.append((cycles, name, bool(now)))
+        previous = mask
+    for cycles, event_id, enabled in dump.event_switches:
+        transitions.append((cycles, str(event_id), enabled))
+    return transitions
+
+
+def _get_ring_off(
+    dump: Dump, requirement_keys: dict[str, set[str]]
+) -> dict[tuple[int, str], tuple[list[int], list[int]]]:
+    """The per-ring intervals of each requirement around its changes. A probe does not synchronize with the
+    change: right after an ON change at C it may still see the old configuration, so a ring counts as
+    covered only from its first record of that group or event at or after C; right before an OFF change, a
+    probe with an earlier TSC may already see the new one, so [C - the ring's largest backward TSC step, C]
+    is unknown on the ring."""
+    transitions = _get_transitions(dump)
+    if not transitions:
+        return {}
+    keys = {key for _, key, _ in transitions}
+    ring_off: dict[tuple[int, str], tuple[list[int], list[int]]] = {}
+    for ring, records in enumerate(dump.rings):
+        # The sorted cycles of the records of each changed group and event in this ring.
+        cycles_of: dict[str, list[int]] = {key: [] for key in keys}
+        for record in records:
+            if record.event.provider != "Scheduler":
+                continue
+            for key in (record.event.group, str(record.event.id)):
+                if key in cycles_of:
+                    cycles_of[key].append(record.cycles)
+        for key_cycles in cycles_of.values():
+            key_cycles.sort()
+        allowance = _get_backward_step(records)
+        intervals_of: dict[str, list[tuple[int, int]]] = {}
+        for cycles, key, enabled in transitions:
+            if enabled:
+                found = cycles_of[key]
+                index = bisect.bisect_left(found, cycles)
+                interval = (cycles, found[index] if index < len(found) else NEVER)
+            else:
+                interval = (max(0, cycles - allowance), cycles + 1)
+            intervals_of.setdefault(key, []).append(interval)
+        for requirement, requirement_key_set in requirement_keys.items():
+            intervals = [
+                interval
+                for key in requirement_key_set
+                for interval in intervals_of.get(key, [])
+            ]
+            if intervals:
+                ring_off[(ring, requirement)] = _merge_intervals(intervals)
+    return ring_off
 
 
 @dataclass(slots=True, eq=False)
@@ -357,6 +476,9 @@ class _RingWalk:
         self.pass_left_open = False
         self.park: Park | None = None
         self.actor_known = not lost_history
+        # The FiberSteal of the next run may be lost: at the start of a ring that lost older records, and
+        # after a gap in the run or steal coverage.
+        self.steal_unknown = lost_history
         self.unknown_since = 0
         self.unknown_intervals: list[tuple[int, int]] = []
 
@@ -383,6 +505,10 @@ def _walk_ring(
     has_gaps = coverage.has_gaps
     actor = facts.actor
     walk = _RingWalk(facts, lost_history)
+
+    def own(requirement: str) -> tuple[tuple[int, str], ...]:
+        return ((ring, requirement),)
+
     epoch: RingEpoch | None = None
     last_cycles = records[0].cycles if records else 0
     previous_cycles = last_cycles
@@ -401,21 +527,23 @@ def _walk_ring(
             walk.pass_left_open = epoch is None and lost_history
             epoch = dump.epochs[record.epoch]
         if has_gaps:
-            if coverage.has_gap("run", last_cycles, cycles):
-                gap = coverage.get_gap_start("run", last_cycles, cycles)
+            if coverage.has_gap("run", last_cycles, cycles, own("run")):
+                gap = coverage.get_gap_start("run", last_cycles, cycles, own("run"))
                 walk.lose_actor(gap if gap is not None else cycles)
+                walk.steal_unknown = True
                 walk.steals.clear()
                 walk.cancels.clear()
                 walk.pass_cut = True
-            if coverage.has_gap("wake", last_cycles, cycles):
+            if coverage.has_gap("wake", last_cycles, cycles, own("wake")):
                 walk.cancels.clear()
-            if coverage.has_gap("steal", last_cycles, cycles):
+            if coverage.has_gap("steal", last_cycles, cycles, own("steal")):
+                walk.steal_unknown = True
                 walk.steals.clear()
-            if coverage.has_gap("pass", last_cycles, cycles):
+            if coverage.has_gap("pass", last_cycles, cycles, own("pass")):
                 # The DispatchPass of these runs may be lost: they belong to no visible pass.
                 walk.members = []
                 walk.pass_cut = True
-            if coverage.has_gap("park", last_cycles, cycles):
+            if coverage.has_gap("park", last_cycles, cycles, own("park")):
                 _close_open_park(walk.park)
                 walk.park = None
             last_cycles = max(last_cycles, cycles)
@@ -435,12 +563,21 @@ def _walk_ring(
                 source = "unknown"
             elif epoch.kind != "scheduler":
                 source = epoch.kind
-            elif has_gaps and coverage.has_gap("steal", previous_cycles, cycles):
+            elif has_gaps and coverage.has_gap(
+                "steal", previous_cycles, cycles, own("steal")
+            ):
                 # A steal right before this run would not have been recorded.
                 source = "unknown"
                 walk.pass_cut = True
+            elif walk.steal_unknown:
+                # Its FiberSteal may be among the records lost before this one; the pass it would belong to
+                # is then not complete, unless it is the first pass of a ring that lost older records.
+                source = "unknown"
+                if not walk.pass_left_open:
+                    walk.pass_cut = True
             else:
                 source = "local"
+            walk.steal_unknown = False
             walk.current = Run(record, fiber, epoch, source, victim, record, steal)
             facts.runs.append(walk.current)
             facts.run_by_eid[record.eid] = walk.current
@@ -488,10 +625,10 @@ def _walk_ring(
             walk.park = None
 
     if walk.current is not None:
-        cut = coverage.has_gap_until_end("run", walk.current.last.cycles)
+        cut = coverage.has_gap_until_end("run", walk.current.last.cycles, own("run"))
         walk.current.quality = "cut" if cut else "right_open"
     if walk.park is not None:
-        cut = coverage.has_gap_until_end("park", walk.park.last.cycles)
+        cut = coverage.has_gap_until_end("park", walk.park.last.cycles, own("park"))
         walk.park.quality = "cut" if cut else "right_open"
     if not walk.actor_known:
         walk.unknown_intervals.append((walk.unknown_since, NEVER))
@@ -631,7 +768,12 @@ class _Pairing:
                 wake.eid in facts.actor_unknown
                 or not self.is_retained(wake)
                 or _is_tie(wake, cancel)
-                or coverage.has_gap("wake", wake.cycles, enqueue.cycles)
+                or coverage.has_gap(
+                    "wake",
+                    wake.cycles,
+                    enqueue.cycles,
+                    ((wake.buffer, "wake_leg"), (enqueue.buffer, "cancel_leg")),
+                )
             ):
                 return wake, "unknown"
             return wake, "ok"
@@ -641,7 +783,9 @@ class _Pairing:
             # A deferred enqueue whose cancel or wake was not recorded would look like this one, and so
             # would one caused by a thread that found no free ring.
             since = switch_out.cycles if switch_out is not None else enqueue.cycles
-            if coverage.has_gap("wake", since, enqueue.cycles):
+            if coverage.has_gap(
+                "wake", since, enqueue.cycles, ((enqueue.buffer, "cancel_leg"),)
+            ):
                 return None, "unknown"
             if self.missing_buffers:
                 return None, "unknown"
@@ -691,9 +835,12 @@ class _Pairing:
         episode = self.open_cancels.pop(fiber, None)
         self.wakes.pop(fiber, None)
         switch_out = self.switch_outs.pop(fiber, None)
+        rings: tuple[tuple[int, str], ...] = ()
+        if switch_out is not None:
+            rings = ((switch_out.buffer, "run"), (record.buffer, "enqueue"))
         if switch_out is not None and (
-            coverage.has_gap("run", switch_out.cycles, record.cycles)
-            or coverage.has_gap("wait", switch_out.cycles, record.cycles)
+            coverage.has_gap("run", switch_out.cycles, record.cycles, rings)
+            or coverage.has_gap("wait", switch_out.cycles, record.cycles, rings)
             or not self.is_retained(switch_out)
         ):
             switch_out = None
@@ -721,7 +868,12 @@ class _Pairing:
             enqueue, wake, switch_out, waker_quality = entry
             target = _get_processor(enqueue, "target")
             enqueue_actor = actor[enqueue.eid]
-            if self.coverage.has_gap("wait", enqueue.cycles, record.cycles):
+            if self.coverage.has_gap(
+                "wait",
+                enqueue.cycles,
+                record.cycles,
+                ((enqueue.buffer, "enqueue"), (record.buffer, "dequeue")),
+            ):
                 quality = "cut"
             elif not self.is_retained(enqueue) or _is_tie(enqueue, record):
                 quality = "ambiguous"
@@ -754,7 +906,12 @@ class _Pairing:
             self.facts.io_unmatched += 1
             return
         matched.complete = record
-        if self.coverage.has_gap("io", matched.enqueue.cycles, record.cycles):
+        if self.coverage.has_gap(
+            "io",
+            matched.enqueue.cycles,
+            record.cycles,
+            ((matched.enqueue.buffer, "io_enqueue"), (record.buffer, "io_complete")),
+        ):
             matched.quality = "cut"
         elif not self.is_io_retained(matched.enqueue) or _is_tie(
             matched.enqueue, record
@@ -788,14 +945,18 @@ def _pair_across_rings(facts: Facts, dump: Dump) -> None:
         group.append(record)
     _take_group(pairing, group)
     for op in pairing.open_ios.values():
-        if coverage.has_gap_until_end("io", op.enqueue.cycles):
+        if coverage.has_gap_until_end(
+            "io", op.enqueue.cycles, ((op.enqueue.buffer, "io_enqueue"),)
+        ):
             op.quality = "cut"
         elif not pairing.is_io_retained(op.enqueue):
             op.quality = "ambiguous"
         else:
             op.quality = "right_open"
     for enqueue, _, switch_out, _ in pairing.pending.values():
-        if coverage.has_gap_until_end("wait", enqueue.cycles):
+        if coverage.has_gap_until_end(
+            "wait", enqueue.cycles, ((enqueue.buffer, "enqueue"),)
+        ):
             quality = "cut"
         elif not pairing.is_retained(enqueue):
             quality = "ambiguous"
@@ -903,7 +1064,7 @@ def _find_holders(facts: Facts, dump: Dump) -> None:
             if enqueue.eid in facts.actor_unknown:
                 wait.holder_quality = "unknown"
         elif target not in by_cpu or coverage.has_gap(
-            "run", enqueue.cycles, enqueue.cycles
+            "run", enqueue.cycles, enqueue.cycles, ((ring_of_cpu[target], "run"),)
         ):
             wait.holder_quality = "unknown"
         else:
@@ -912,8 +1073,9 @@ def _find_holders(facts: Facts, dump: Dump) -> None:
             )
 
 
-def _get_complete_from(dump: Dump, roles: tuple[str, ...]) -> int:
-    """The TSC up to which a ring holding records of roles may have lost records. A wrapped ring's first
+def _get_complete_from(dump: Dump) -> int:
+    """The TSC up to which a wrapped ring may have lost records. The surviving suffix does not tell which
+    events the overwritten prefix held, so every wrapped ring counts for every kind of pair. Its first
     retained record may carry an earlier TSC than the overwritten ones (a probe reuses an earlier TSC read),
     so its bound is that record's TSC plus the largest backward TSC step of that ring; the end of the dump for
     a wrapped ring with no record left."""
@@ -923,8 +1085,6 @@ def _get_complete_from(dump: Dump, roles: tuple[str, ...]) -> int:
             continue
         if not records:
             complete_from = max(complete_from, dump.end_cycles)
-            continue
-        if not any(record.event.role in roles for record in records):
             continue
         complete_from = max(
             complete_from, records[0].cycles + _get_backward_step(records)
@@ -980,8 +1140,8 @@ def build_facts(dump: Dump) -> Facts:
     facts = Facts(
         Coverage(dump),
         [None] * len(dump.records),
-        _get_complete_from(dump, FIBER_PAIR_ROLES),
-        _get_complete_from(dump, IO_PAIR_ROLES),
+        _get_complete_from(dump),
+        _get_complete_from(dump),
     )
     for buffer, records in zip(dump.buffers, dump.rings):
         _walk_ring(facts, dump, buffer.index, buffer.has_lost_history(), records)

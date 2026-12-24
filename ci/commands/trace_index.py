@@ -429,6 +429,16 @@ def _get_view_names(events: dict[int, Event]) -> dict[int, str]:
     return names
 
 
+def _quote_literal(text: str) -> str:
+    """text as an SQL string literal."""
+    return "'" + text.replace("'", "''") + "'"
+
+
+def _quote_name(name: str) -> str:
+    """name as an SQL identifier."""
+    return '"' + name.replace('"', '""') + '"'
+
+
 def _get_fiber_label_sql(column: str) -> str:
     """SQL for the label of a FiberId column, as fiber_label writes it."""
     return (
@@ -485,7 +495,7 @@ def get_view_columns(event: Event) -> list[tuple[str, str, int]]:
         column = f"p.a{position}"
         if arg.type == "enum" and arg.enum_names:
             cases = " ".join(
-                f"WHEN {code} THEN '{label}'"
+                f"WHEN {code} THEN {_quote_literal(label)}"
                 for code, label in enumerate(arg.enum_names)
             )
             add(f"CASE {column} {cases} ELSE {column} END", arg.name, position)
@@ -517,14 +527,16 @@ def _create_event_tables(
             f', a{position} {"TEXT" if arg.type == "text" else "INTEGER"}'
             for position, arg in enumerate(event.args)
         )
-        db.execute(f'CREATE TABLE "{table}" (eid INTEGER PRIMARY KEY{columns})')
+        db.execute(
+            f"CREATE TABLE {_quote_name(table)} (eid INTEGER PRIMARY KEY{columns})"
+        )
         select_list = "".join(
-            f', {expression} AS "{name}"'
+            f", {expression} AS {_quote_name(name)}"
             for expression, name, _ in get_view_columns(event)
         )
         db.execute(
-            f'CREATE VIEW "{view}" AS SELECT e.eid, e.ring_id, e.slot, e.epoch_id, e.cycles, e.ts_ns, e.cpu, '
-            f'e.actor_run_id{select_list} FROM "{table}" p JOIN event e USING(eid)'
+            f"CREATE VIEW {_quote_name(view)} AS SELECT e.eid, e.ring_id, e.slot, e.epoch_id, e.cycles, "
+            f"e.ts_ns, e.cpu, e.actor_run_id{select_list} FROM {_quote_name(table)} p JOIN event e USING(eid)"
         )
 
 
@@ -793,7 +805,7 @@ def _write_events(
     db.executemany(f"INSERT INTO event VALUES ({', '.join('?' * 9)})", event_rows)
     for table, rows in payloads.items():
         marks = ", ".join("?" * len(rows[0]))
-        db.executemany(f'INSERT INTO "{table}" VALUES ({marks})', rows)
+        db.executemany(f"INSERT INTO {_quote_name(table)} VALUES ({marks})", rows)
     db.executemany(
         "INSERT INTO fiber VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         [
@@ -949,7 +961,9 @@ def _get_verdict_links(dump: Dump, facts: Facts) -> list[tuple[int, int]]:
     candidates: dict[int, list[Record]] = {}
     claims: dict[int, int] = {}
     for grow in grows:
-        if facts.coverage.has_gap("verdict", grow.cycles, grow.cycles):
+        if facts.coverage.has_gap(
+            "verdict", grow.cycles, grow.cycles, ((grow.buffer, "verdict"),)
+        ):
             continue
         matches = [
             verdict
@@ -991,9 +1005,9 @@ def _write_width_change(db: sqlite3.Connection, dump: Dump, facts: Facts) -> Non
         SELECT g.eid AS change_eid, g.ts_ns, 'grow' AS change, g."from" AS from_width, g."from" + 1 AS to_width,
                g.producer AS processor, {started} AS started, g.door,
                (SELECT l.verdict_eid FROM verdict_link l WHERE l.change_eid = g.eid) AS verdict_eid
-        FROM "{roles["Grow"]}" g
+        FROM {_quote_name(roles["Grow"])} g
         UNION ALL
-        SELECT s.eid, s.ts_ns, 'shrink', s."from", s."to", s.processor, NULL, NULL, NULL FROM "{roles["Shrink"]}" s"""
+        SELECT s.eid, s.ts_ns, 'shrink', s."from", s."to", s.processor, NULL, NULL, NULL FROM {_quote_name(roles["Shrink"])} s"""
     )
 
 
@@ -1100,7 +1114,7 @@ def _describe(db: sqlite3.Connection, table: str) -> None:
                 grain = ("typed records of one event type",)
             print(f"  {kind:<5} {name:<40} {grain[0] if grain else ''}")
         return
-    columns = db.execute(f'SELECT * FROM "{table}" LIMIT 0').description
+    columns = db.execute(f"SELECT * FROM {_quote_name(table)} LIMIT 0").description
     grain = db.execute(
         "SELECT meaning FROM doc WHERE object = ? AND column_name = ''", (table,)
     ).fetchone()

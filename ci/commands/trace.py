@@ -1150,9 +1150,13 @@ def _get_fiber_states(
     coverage = facts.coverage
     untimed = selection.get_untimed()
 
-    def get_end_ns(requirement: str, start: Record, end_cycles: int) -> int:
+    def get_end_ns(requirement: str, start: Record, end_cycles: int, leg: str) -> int:
+        """The end of a state from start: end_cycles, or the first gap of requirement, or of leg on the
+        ring of start."""
         end_cycles = max(end_cycles, start.cycles)
-        gap = coverage.get_gap_start(requirement, start.cycles, end_cycles)
+        gap = coverage.get_gap_start(
+            requirement, start.cycles, end_cycles, ((start.buffer, leg),)
+        )
         return dump.to_ns(gap if gap is not None else end_cycles)
 
     states: dict[int, list[_Slice]] = {}
@@ -1196,7 +1200,7 @@ def _get_fiber_states(
             states[fiber].append(
                 _Slice(
                     run.end.ns,
-                    get_end_ns("run", run.end, following),
+                    get_end_ns("run", run.end, following, "run"),
                     "not running",
                     _annotations(run.end),
                 )
@@ -1206,7 +1210,7 @@ def _get_fiber_states(
             continue
         end_ns = wait.run.record.ns
         if wait.quality == "cut":
-            end_ns = get_end_ns("wait", wait.enqueue, wait.run.record.cycles)
+            end_ns = get_end_ns("wait", wait.enqueue, wait.run.record.cycles, "enqueue")
         states.setdefault(wait.run.fiber, []).append(
             _Slice(wait.enqueue.ns, end_ns, "ready", _annotations(wait.enqueue))
         )
@@ -1217,7 +1221,7 @@ def _get_fiber_states(
         states.setdefault(enqueue.get("fiber"), []).append(
             _Slice(
                 enqueue.ns,
-                get_end_ns("wait", enqueue, coverage.end),
+                get_end_ns("wait", enqueue, coverage.end, "enqueue"),
                 "ready",
                 _annotations(enqueue) + [("quality", open_enqueue.quality)],
             )
