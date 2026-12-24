@@ -86,6 +86,14 @@ thread_local Fiber * threadFiber = nullptr;
 // draining its ring and wedges the processor - so the proxy park fails loud when this is set.
 static thread_local uint16_t schedulerProcessorNumber = kInvalidProcessorNumber;
 
+// Set for the lifetime of a scheduler or worker thread. The kernel ties a pending operation to the thread that submitted
+// it: once that thread exits, the operation fails with ECANCELED. Any other thread may exit at any time, and its submit
+// would take along what fibers have queued on the ring, so only these threads submit one. They cannot end before an
+// operation they submitted: both loops run until destroy sets stopping, and destroy's contract is that no fiber exists by
+// then, so no operation of a fiber is pending. The doorbell's poll may end with its thread: nothing parks on the ring
+// any more, and destroy joins every scheduler and worker thread before it destroys the rings.
+static thread_local bool submitterThread = false;
+
 Fiber::Fiber(bool isProxyFiber) noexcept
     : state(isProxyFiber ? FiberState::RUNNING : FiberState::SUSPENDED)
     , isProxyFiber(isProxyFiber)
@@ -491,9 +499,14 @@ void FiberScheduler::ProcessorState::wakeThread() noexcept
     {
         Perf::getSimpleCounter(simpleCounters[SCHEDULER_THREAD_WAKED], number).increment();
 
-        int r = ::eventfd_write(eventFd, 1);
-        SILK_ASSERT(!r);
+        ringEventFd();
     }
+}
+
+void FiberScheduler::ProcessorState::ringEventFd() noexcept
+{
+    int r = ::eventfd_write(eventFd, 1);
+    SILK_ASSERT(!r);
 }
 
 bool FiberScheduler::ProcessorState::parkThread(uint64_t waitNs, CpuTimer * timer) noexcept
@@ -547,6 +560,10 @@ bool FiberScheduler::ProcessorState::hasWork() const noexcept
         return true;
     }
     if (!cancelQueue.empty())
+    {
+        return true;
+    }
+    if (submitRequested.load(std::memory_order_acquire))
     {
         return true;
     }
@@ -610,14 +627,23 @@ bool FiberScheduler::ProcessorState::postWakeup(ProcessorState * target) noexcep
 
     Perf::getSimpleCounter(simpleCounters[SCHEDULER_THREAD_WAKED], number).increment();
 
-    enqueueWakeup(target);
-    submitIo(true);
+    if (enqueueWakeup(target))
+    {
+        submitIo(true);
+    }
 
     return true;
 }
 
-void FiberScheduler::ProcessorState::enqueueWakeup(ProcessorState * target) noexcept
+bool FiberScheduler::ProcessorState::enqueueWakeup(ProcessorState * target) noexcept
 {
+    // A thread that must not submit the ring rings the target's eventfd instead.
+    if (!submitterThread)
+    {
+        target->ringEventFd();
+        return false;
+    }
+
     // Fill (do not submit) a doorbell SQE on this (the caller's) ring posting straight into the target's
     // CQ via IORING_OP_MSG_RING, waking its io_uring_enter2 - cheaper than the eventfd doorbell.
     // IOSQE_CQE_SKIP_SUCCESS drops our send-side completion, so only the target's CQE lands, tagged
@@ -636,6 +662,16 @@ void FiberScheduler::ProcessorState::enqueueWakeup(ProcessorState * target) noex
     {
         submitIo(true);
     }
+
+    return true;
+}
+
+void FiberScheduler::ProcessorState::requestSubmit() noexcept
+{
+    // The flag is stored before wakeThread's fence and read by hasWork behind the fence of the park, so a scheduler thread
+    // that parks concurrently sees either the request or the doorbell.
+    submitRequested.store(true, std::memory_order_release);
+    wakeThread();
 }
 
 template <typename Setup>
@@ -682,7 +718,8 @@ bool FiberScheduler::ProcessorState::submitIo(bool flush) noexcept
     // Fast path: read SQ tail outside the lock. Returns false without taking
     // the submission lock when there's nothing to submit or the count/staleness
     // thresholds haven't been met. Kept small so it inlines into runFiber;
-    // the rest lives in submitIoSlow.
+    // the rest lives in submitIoSlow. Only a thread that outlives every
+    // operation submits, see submitterThread; the others call requestSubmit.
     uint32_t count = sqReady();
     if (count == 0)
     {
@@ -725,6 +762,8 @@ void FiberScheduler::ProcessorState::trySubmitIo() noexcept
 
 bool FiberScheduler::ProcessorState::submitIoLocked(uint64_t startCycles) noexcept
 {
+    SILK_ASSERT(submitterThread, "a thread that may exit before the operations submitted a ring");
+
     uint32_t count = sqReady();
     if (count == 0)
     {
@@ -1475,8 +1514,7 @@ void FiberScheduler::scheduleAll(Fiber ** fibers, uint64_t count) noexcept
 
         Perf::getSimpleCounter(simpleCounters[SCHEDULER_THREAD_WAKED], processor->number).increment();
 
-        processor->enqueueWakeup(target);
-        enqueued = true;
+        enqueued |= processor->enqueueWakeup(target);
     }
 
     if (enqueued)
@@ -1617,9 +1655,14 @@ void FiberScheduler::enqueueIo(IoFuture * future, Setup && setup) noexcept
     }
 
     // runFiber submits the ring of the fiber's processor once the fiber suspends; a proxy fiber has no runFiber,
-    // and a fiber a worker thread runs can fill the ring of another CPU, so either submits here.
+    // so its processor's scheduler thread submits, and a fiber a worker thread runs can fill the ring of another
+    // CPU, so it submits here.
     Fiber * fiber = getCurrentFiber();
-    if (fiber->isProxyFiber || processor->number != fiber->processorNumber)
+    if (fiber->isProxyFiber)
+    {
+        processor->requestSubmit();
+    }
+    else if (processor->number != fiber->processorNumber)
     {
         processor->submitIo(true);
     }
@@ -1737,9 +1780,13 @@ void FiberScheduler::cancelIo(IoFuture * future) noexcept
         yield();
     }
 
-    // If we enqueued to a ring runFiber does not submit, force-submit.
+    // If we enqueued to a ring runFiber does not submit, force-submit, or have its scheduler thread do it.
     Fiber * fiber = getCurrentFiber();
-    if (fiber->isProxyFiber || processorNumber != fiber->processorNumber)
+    if (fiber->isProxyFiber)
+    {
+        processor->requestSubmit();
+    }
+    else if (processorNumber != fiber->processorNumber)
     {
         processor->submitIo(true);
     }
@@ -1814,6 +1861,7 @@ LatencyReport FiberScheduler::reportLatency(ProfileEventKind kind, uint8_t categ
 void FiberScheduler::runScheduler(ProcessorState * processor) noexcept
 {
     schedulerProcessorNumber = processor->number;
+    submitterThread = true;
 
     int r = pinThreadToCpu(processor->number);
     SILK_ASSERT(!r, "could not pin the scheduler thread to its cpu: r=%d", r);
@@ -1913,6 +1961,10 @@ bool FiberScheduler::runServiceLoop(ProcessorState * processor, uint64_t waitNs,
 
     // Drain all pending work that arrived while we were waiting (or immediately, when waitNs=0).
     bool didWork = false;
+    if (processor->submitRequested.load(std::memory_order_relaxed) && processor->submitRequested.exchange(false, std::memory_order_acq_rel))
+    {
+        didWork |= processor->submitIo(true);
+    }
     didWork |= handleCompletionQueue(processor);
     didWork |= handleSleepQueue(processor);
     didWork |= handleCancelQueue(processor);
@@ -2135,14 +2187,14 @@ bool FiberScheduler::sweepBacklog(ProcessorState * processor) noexcept
             }
         }
 
-        // Work present but unattended: ring completions or a due sleep deadline behind
-        // a stale heartbeat. A parked owner self-wakes; an attending one never hits.
+        // Work present but unattended: ring completions, a requested submit or a due sleep
+        // deadline behind a stale heartbeat. A parked owner self-wakes; an attending one never hits.
         if (!neighbor->sleeping.load(std::memory_order_relaxed))
         {
             uint64_t lastServiceCycles = neighbor->lastServiceCycles.load(std::memory_order_relaxed);
             if (nowCycles - lastServiceCycles >= options.backlogAgeCycles)
             {
-                if (neighbor->cqReady())
+                if (neighbor->cqReady() || neighbor->submitRequested.load(std::memory_order_relaxed))
                 {
                     return true;
                 }
@@ -2193,8 +2245,10 @@ bool FiberScheduler::startProcessor(ProcessorState * producer, uint16_t prefixCo
     {
         Perf::getSimpleCounter(simpleCounters[SCHEDULER_THREAD_WAKED], producer->number).increment();
 
-        producer->enqueueWakeup(started);
-        producer->submitIo(true);
+        if (producer->enqueueWakeup(started))
+        {
+            producer->submitIo(true);
+        }
     }
 
     return true;
@@ -2742,6 +2796,8 @@ void FiberScheduler::runFiber(Fiber * fiber, CpuTimer * timer) noexcept
 
 void FiberScheduler::runThreadWorker() noexcept
 {
+    submitterThread = true;
+
     // Confine the overflow pool to the active CPUs so silk never runs a fiber on
     // a reserved core, and so a worker never injects from an inactive CPU.
     int r = pinThreadToCpus(scheduler->activeMask);

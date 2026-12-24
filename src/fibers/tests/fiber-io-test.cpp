@@ -24,8 +24,8 @@
 namespace silk
 {
 
-// Async IO from a non-fiber thread (proxy fiber): enqueueIo must call
-// submitIo immediately since there is no runFiber to flush the SQE.
+// Async IO from a non-fiber thread (proxy fiber): enqueueIo must have the SQE
+// submitted since there is no runFiber to flush it.
 TEST(FiberIo, asyncIoFromThread)
 {
     int fds[2];
@@ -106,6 +106,107 @@ TEST(FiberIo, thiefSubmitsIoOfBlockedProcessor)
 
     ::close(fds[0]);
     ::close(fds[1]);
+}
+
+// The kernel cancels a pending operation once the thread that submitted it has exited, so a thread that starts one
+// must not be the submitter: the operation outlives it.
+TEST(FiberIo, asyncIoOutlivesItsThread)
+{
+    int fds[2];
+    int r = ::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, fds);
+    ASSERT_EQ(r, 0);
+
+    char buf[8] = {};
+    iovec riov{buf, sizeof(buf)};
+    uint64_t bytesRead = 0;
+    FiberScheduler::IoFuture future;
+    std::thread thread([&]() noexcept { FiberScheduler::read(fds[0], &riov, 1, 0, &bytesRead, &future); });
+    thread.join();
+
+    // The read has to wait in the kernel before the data comes. A read submitted later would pass for another reason, so
+    // the pause can only hide the error, never cause one.
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+
+    ssize_t written = ::write(fds[1], "late", 4);
+    ASSERT_EQ(written, 4);
+
+    r = future.wait();
+    EXPECT_EQ(r, 0);
+    EXPECT_EQ(bytesRead, 4u);
+    EXPECT_EQ(std::string_view(buf, 4), "late");
+
+    ::close(fds[0]);
+    ::close(fds[1]);
+}
+
+// Wakeups from a non-fiber thread share its CPU's ring with the operations of fibers. They must not submit those either.
+TEST(FiberIo, wakeupsOfExitingThreadsKeepPendingIo)
+{
+    static constexpr uint32_t ROUNDS = 2000;
+    static constexpr uint32_t READERS = 16;
+
+    struct Reader
+    {
+        int fds[2];
+        FiberFuture future;
+
+        static int fiberMain(Reader ** reader) noexcept
+        {
+            for (uint32_t i = 0; i < ROUNDS; ++i)
+            {
+                char byte;
+                uint64_t bytesRead = 0;
+                int r = FiberScheduler::read((*reader)->fds[0], &byte, 1, 0, &bytesRead);
+                if (r)
+                {
+                    return r;
+                }
+
+                EXPECT_EQ(bytesRead, 1u);
+            }
+
+            return 0;
+        }
+    };
+
+    Reader readers[READERS];
+    for (Reader & reader : readers)
+    {
+        int r = ::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, reader.fds);
+        ASSERT_EQ(r, 0);
+        r = FiberScheduler::run(Reader::fiberMain, {&reader}, &reader.future);
+        ASSERT_EQ(r, 0);
+    }
+
+    // Each round's thread starts and joins a fiber, which rings a doorbell from this thread, and then exits.
+    for (uint32_t i = 0; i < ROUNDS; ++i)
+    {
+        std::thread thread(
+            [&]() noexcept
+            {
+                FiberFuture future;
+                int r = FiberScheduler::run(+[](int *) noexcept { return 0; }, {0}, &future);
+                EXPECT_EQ(r, 0);
+                r = future.wait();
+                EXPECT_EQ(r, 0);
+            });
+
+        for (Reader & reader : readers)
+        {
+            ssize_t written = ::write(reader.fds[1], "x", 1);
+            EXPECT_EQ(written, 1);
+        }
+
+        thread.join();
+    }
+
+    for (Reader & reader : readers)
+    {
+        int r = reader.future.wait();
+        EXPECT_EQ(r, 0);
+        ::close(reader.fds[0]);
+        ::close(reader.fds[1]);
+    }
 }
 
 // Basic blocking read/write through a pipe.
