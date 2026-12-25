@@ -6,7 +6,7 @@ from praktika.infrastructure.cloud import CloudInfrastructure
 _PRAKTIKA_PACKAGE_BASE_URL = (
     "https://praktika-artifacts-eu-north-1.s3.amazonaws.com/packages"
 )
-_PRAKTIKA_VERSION = "0.1.35.dev0+g4ee7ef4ca32a"
+_PRAKTIKA_VERSION = "0.1.35.dev0+g214de35c43e0"
 _VERSION_URL = _PRAKTIKA_VERSION.replace("+", "%2B")
 _PRAKTIKA_WHL = f"{_PRAKTIKA_PACKAGE_BASE_URL}/praktika-{_VERSION_URL}-py3-none-any.whl"
 _PRAKTIKA_CONTROLLER_WHL = (
@@ -162,7 +162,7 @@ def _praktika_launch_user_data():
 
 # Bump on any change to the image content (OS packages, the baked venv, the
 # controller contract, or the Silk components) so AWS re-bakes a fresh AMI.
-image_recipe_version = "1.1.2"
+image_recipe_version = "1.1.3"
 
 _RUNTIME_BASE_VENV = "praktika-runtime"
 
