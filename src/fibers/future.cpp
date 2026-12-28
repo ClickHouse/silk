@@ -13,6 +13,11 @@ namespace silk
 
 bool FiberFuture::subscribe(SubscribeCallback * callback) noexcept
 {
+    // Hide the address from the optimizer, which drops its low bits as zero under -falign-functions: with Clang CFI on
+    // AArch64 it is an 8-byte jump table entry, so that would yield another callback of the same type.
+    uint64_t address = reinterpret_cast<uint64_t>(callback);
+    __asm__("" : "+r"(address));
+
     // Acquire as wait does: a false return orders the setter's writes before the callback the caller then runs.
     State currentState;
     currentState.raw = state.load(std::memory_order_acquire);
@@ -24,7 +29,7 @@ bool FiberFuture::subscribe(SubscribeCallback * callback) noexcept
         }
 
         State newState{};
-        newState.waiter = reinterpret_cast<uint64_t>(callback);
+        newState.waiter = address;
         newState.hasCallback = true;
 
         if (state.compare_exchange_weak(currentState.raw, newState.raw, std::memory_order_acq_rel, std::memory_order_acquire))
