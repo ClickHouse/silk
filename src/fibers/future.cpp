@@ -13,8 +13,9 @@ namespace silk
 
 bool FiberFuture::subscribe(SubscribeCallback * callback) noexcept
 {
+    // Acquire as wait does: a false return orders the setter's writes before the callback the caller then runs.
     State currentState;
-    currentState.raw = state.load(std::memory_order_relaxed);
+    currentState.raw = state.load(std::memory_order_acquire);
     for (;;)
     {
         if (currentState.isSet)
@@ -26,7 +27,7 @@ bool FiberFuture::subscribe(SubscribeCallback * callback) noexcept
         newState.waiter = reinterpret_cast<uint64_t>(callback);
         newState.hasCallback = true;
 
-        if (state.compare_exchange_weak(currentState.raw, newState.raw, std::memory_order_acq_rel, std::memory_order_relaxed))
+        if (state.compare_exchange_weak(currentState.raw, newState.raw, std::memory_order_acq_rel, std::memory_order_acquire))
         {
             return true;
         }
