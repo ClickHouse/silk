@@ -484,16 +484,21 @@ StandardError=append:/var/log/praktika-controller.log
 [Install]
 WantedBy=multi-user.target
 """
-    # Boot watchdog: reap a pool box whose controller never came up (e.g. a late
-    # ENA NIC makes cloud-init skip user_data, so praktika-controller never starts
+    # Boot watchdog: reap a pool box whose controller never actually came up (e.g.
+    # a late/blackholed NIC wedges the launcher before praktika-controller starts,
     # yet EC2 status checks pass and the ASG keeps the box InService, starving its
-    # pool). Gate on the controller unit, not IMDS — a late-NIC box can have IMDS
-    # back yet no controller. Image Builder test hosts also lack the controller;
-    # the test phase disarms this timer up front (_disarm_boot_watchdog_test_component).
+    # pool). The controller touches a tmpfs readiness marker and keeps it fresh
+    # (ReadinessBeacon); reap unless it's fresh. Beats `systemctl is-active`, which
+    # (the unit is Type=simple) reports active while the launcher is still blocked
+    # in its IMDS curls. Image Builder test hosts lack the controller; the test
+    # phase disarms this timer up front (_disarm_boot_watchdog_test_component).
     boot_watchdog = """#!/usr/bin/env bash
 set -uo pipefail
-systemctl is-active --quiet praktika-controller && exit 0
-echo "praktika-boot-watchdog: praktika-controller not active after grace period; powering off for ASG replacement" > /dev/kmsg 2>/dev/null || true
+marker=/run/praktika-controller.ready
+if [ -e "$marker" ] && [ "$(( $(date +%s) - $(stat -c %Y "$marker") ))" -le 90 ]; then
+  exit 0
+fi
+echo "praktika-boot-watchdog: controller readiness marker missing or stale after grace period; powering off for ASG replacement" > /dev/kmsg 2>/dev/null || true
 systemctl poweroff --no-block
 """
     boot_watchdog_service_unit = """[Unit]
