@@ -9,7 +9,7 @@ COVERAGE_HTML_ARTIFACT = Artifact.Config(
 
 FMT_JOB = Job.Config(
     name="Formatting",
-    runs_on=[RunnerLabels.ARM_2CPU_4G],
+    runs_on=[RunnerLabels.ARM_4CPU_8G],
     command="python3 ./ci/jobs/fmt_job.py",
     digest_config=Job.CacheDigestConfig(
         include_paths=["src", "include", "bb", "ci"],
@@ -18,7 +18,7 @@ FMT_JOB = Job.Config(
 
 CODE_REVIEW_JOB = Job.Config(
     name="Code Review",
-    runs_on=[RunnerLabels.ARM_2CPU_4G_BEDROCK],
+    runs_on=[RunnerLabels.ARM_4CPU_8G_BEDROCK],
     command=(
         "python3 -I -m praktika review --provider bedrock-openai "
         "--model global.openai.gpt-6.1-sol --reasoning-effort xhigh "
@@ -100,7 +100,7 @@ BUILD_VARIANTS = [
 
 PUBLISH_COVERAGE_REPORT_JOB = Job.Config(
     name="Publish Coverage Report",
-    runs_on=[RunnerLabels.AMD_2CPU_4G],
+    runs_on=[RunnerLabels.AMD_4CPU_8G],
     command="python3 ./ci/jobs/deploy_pages.py",
     requires=[COVERAGE_HTML_ARTIFACT.name],
     timeout=30 * 60,
@@ -109,7 +109,7 @@ PUBLISH_COVERAGE_REPORT_JOB = Job.Config(
 
 REBUILD_CLICKHOUSE_PUBLIC_JOB = Job.Config(
     name="Rebuild clickhouse-public",
-    runs_on=[RunnerLabels.ARM_2CPU_4G],
+    runs_on=[RunnerLabels.ARM_4CPU_8G],
     command="python3 ./ci/jobs/rebuild_clickhouse_public.py",
     timeout=15 * 60,
     enable_gh_auth=True,
