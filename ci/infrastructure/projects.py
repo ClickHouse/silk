@@ -265,9 +265,9 @@ PROJECTS = [
                 size=0,
                 max_size=50,
                 volume_size_gb=100,
-                # Keep one warm runner so the Config Workflow job, which gates
-                # every pipeline, does not wait on a cold scale-up.
-                capacity_reserve=1,
+                # No warm reserve: jobs moved to arm_4cpu_8g (which now carries the
+                # Config-gate reserve). Kept only so in-flight PRs on the old label
+                # still scale up on demand; no point keeping a warm c7g.large box.
                 image_builder=_IMAGE_BUILDERS_BY_NAME["ci-arm64-image"],
                 allowed_ssm_parameters=[],
                 user_data=_praktika_launch_user_data(),
@@ -351,6 +351,77 @@ PROJECTS = [
             Components.RunnerPool(
                 name="arm_2cpu_4g_bedrock",
                 instance_type="c7g.large",
+                scaling=Components.RunnerPool.Scaling.Auto,
+                size=0,
+                max_size=50,
+                volume_size_gb=100,
+                image_builder=_IMAGE_BUILDERS_BY_NAME["ci-arm64-image"],
+                allowed_ssm_parameters=[],
+                user_data=_praktika_launch_user_data(),
+                allowed_secrets=[],
+                allowed_s3_prefixes=["artifacts-eu-north-1"],
+                allow_all_ssm_parameters=False,
+                allow_all_secrets=False,
+                allow_all_s3_prefixes=False,
+                allow_ssm_debug=False,
+                ext={
+                    "system_logs": True,
+                    "iam_statements": [_CODE_REVIEW_BEDROCK_IAM_STATEMENT],
+                },
+            ),
+            # --- 4cpu_8g tier (c8g.xlarge / c7a.xlarge) ------------------------
+            # The 2cpu_4g pools above run on c7g.large / c7a.large. The arm
+            # c7g.large (Graviton3) boxes presumably hit the intermittent
+            # primary-ENA-NIC bring-up failure at boot — network-dead "zombie"
+            # runners that never start the controller yet pass EC2 status checks
+            # and starve the pool. These larger c8g.xlarge (Graviton4) / c7a.xlarge
+            # 4cpu_8g pools replace them for the active jobs. The 2cpu_4g pools are
+            # kept (no longer targeted) so in-flight PRs still referencing the old
+            # labels don't lose their runners; drop them in a later cleanup.
+            Components.RunnerPool(
+                name="arm_4cpu_8g",
+                instance_type="c8g.xlarge",
+                scaling=Components.RunnerPool.Scaling.Auto,
+                size=0,
+                max_size=50,
+                volume_size_gb=100,
+                # Keep one warm runner so the Config Workflow job, which gates
+                # every pipeline, does not wait on a cold scale-up.
+                capacity_reserve=1,
+                image_builder=_IMAGE_BUILDERS_BY_NAME["ci-arm64-image"],
+                allowed_ssm_parameters=[],
+                user_data=_praktika_launch_user_data(),
+                allowed_secrets=[],
+                allowed_s3_prefixes=["artifacts-eu-north-1"],
+                allow_all_ssm_parameters=False,
+                allow_all_secrets=False,
+                allow_all_s3_prefixes=False,
+                allow_ssm_debug=False,
+                ext={"system_logs": True},
+            ),
+            Components.RunnerPool(
+                name="amd_4cpu_8g",
+                instance_type="c7a.xlarge",
+                scaling=Components.RunnerPool.Scaling.Auto,
+                size=0,
+                max_size=50,
+                volume_size_gb=100,
+                image_builder=_IMAGE_BUILDERS_BY_NAME["ci-x86_64-image"],
+                allowed_ssm_parameters=[],
+                user_data=_praktika_launch_user_data(),
+                allowed_secrets=[],
+                allowed_s3_prefixes=["artifacts-eu-north-1"],
+                allow_all_ssm_parameters=False,
+                allow_all_secrets=False,
+                allow_all_s3_prefixes=False,
+                allow_ssm_debug=False,
+                ext={"system_logs": True},
+            ),
+            # Dedicated pool for the AI Code Review job (4cpu_8g), with the same
+            # scoped bedrock:InvokeModel grant as arm_2cpu_4g_bedrock.
+            Components.RunnerPool(
+                name="arm_4cpu_8g_bedrock",
+                instance_type="c8g.xlarge",
                 scaling=Components.RunnerPool.Scaling.Auto,
                 size=0,
                 max_size=50,
